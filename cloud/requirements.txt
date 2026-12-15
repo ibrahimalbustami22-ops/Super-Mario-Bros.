@@ -4,3 +4,4 @@ Pillow>=11,<14
 google-auth>=2.37,<3
 requests>=2.32,<3
 CacheControl>=0.14,<1
+websockets>=14,<17

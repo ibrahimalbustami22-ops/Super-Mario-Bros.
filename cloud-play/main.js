@@ -12,6 +12,7 @@ try{const u=new URL(cloud);cloudReady=u.protocol==='https:'&&u.pathname==='/'&&!
 let user,library,games=[],file=null,role=null,key='',code='',busy=false,version=0,inputBusy=false,dirty=true,lastInput='',lastFrame=0;
 let selection=0;const canvas=$('screen'),ctx=canvas.getContext('2d',{alpha:false});ctx.imageSmoothingEnabled=false;
 let keyboard=0,pad=0,pointers=new Map(),touchId=null,x=0,y=0,touch=false;
+let streamSocket=null,streamReady=false,streamMode='connecting',streamFrames=0,streamSample=0;
 function update(){
   $('host').disabled=!user||!cloudReady||!file||busy||!!role;$('join').disabled=!user||!cloudReady||busy||!!role;
   $('game').disabled=busy||!!role;$('file').disabled=busy||!!role;$('joinCode').disabled=busy||!!role;
@@ -41,7 +42,7 @@ function display(){
   $('play').hidden=true;$('stats').textContent='Starting cloud emulator…';resetControls();
 }
 function play(t){
-  active(t);busy=false;$('play').hidden=false;update();frameLoop(t);poll(t);sendInput(true);
+  active(t);busy=false;$('play').hidden=false;update();lastFrame=0;streamFrames=0;streamSample=Date.now();openStream(t);poll(t);sendInput(true);
 }
 async function host(){
   if($('host').disabled)return;
@@ -78,21 +79,57 @@ async function join(){
 }
 async function end(message='Left room.'){
   const oldKey=key,oldCode=code;
-  version++;role=null;key='';code='';busy=false;
+  version++;closeStream();role=null;key='';code='';busy=false;
   resetControls();$('play').hidden=true;$('room').hidden=true;$('setup').hidden=false;status(message);update();
   if(oldKey&&oldCode){try{await fetch(cloud+'/api/rooms/'+oldCode,{method:'DELETE',headers:{Authorization:'Bearer '+oldKey},cache:'no-store',referrerPolicy:'no-referrer'});}catch{}}
 }
 $('host').onclick=host;$('join').onclick=join;$('leave').onclick=()=>end();
 $('copy').onclick=async()=>{try{await navigator.clipboard.writeText($('roomLink').value);status('Invite copied.');}catch{$('roomLink').select();status('Copy the selected invite.');}};
+function closeStream(){
+  const old=streamSocket;streamSocket=null;streamReady=false;
+  if(old){try{old.close();}catch{}}
+}
+async function renderFrame(blob,t){
+  if(t!==version)return;
+  if(typeof createImageBitmap==='function'){
+    const bmp=await createImageBitmap(blob);
+    try{if(t===version){ctx.drawImage(bmp,0,0,256,384);lastFrame=Date.now();streamFrames++;}}finally{bmp.close();}
+  }else{
+    const url=URL.createObjectURL(blob);
+    try{const img=new Image();img.src=url;await img.decode();if(t===version){ctx.drawImage(img,0,0,256,384);lastFrame=Date.now();streamFrames++;}}finally{URL.revokeObjectURL(url);}
+  }
+}
+function openStream(t){
+  streamMode='connecting';streamReady=false;
+  let ws,decodeBusy=false,timer=null,fellBack=false;
+  function fallback(){
+    if(fellBack||t!==version)return;
+    fellBack=true;clearTimeout(timer);closeStream();streamMode='HTTP fallback';frameLoop(t);sendInput(true);
+  }
+  try{
+    const url=new URL(cloud+endpoint('/stream'));url.protocol='wss:';
+    ws=new WebSocket(url);streamSocket=ws;ws.binaryType='blob';
+    timer=setTimeout(fallback,5000);
+    ws.onopen=()=>{if(t===version&&streamSocket===ws)ws.send(JSON.stringify({key}));};
+    ws.onmessage=async event=>{
+      if(t!==version||streamSocket!==ws)return;
+      if(typeof event.data==='string'){
+        try{if(JSON.parse(event.data).ready){clearTimeout(timer);streamReady=true;streamMode='WebSocket';sendInput(true);}}catch{}
+        return;
+      }
+      if(!streamReady||decodeBusy)return;
+      decodeBusy=true;
+      try{await renderFrame(event.data,t);}catch{}finally{decodeBusy=false;}
+    };
+    ws.onerror=fallback;ws.onclose=fallback;
+  }catch{fallback();}
+}
 async function frameLoop(t){
-  if(t!==version||!key)return;let delayed=false;
+  if(t!==version||!key||streamReady)return;let delayed=false;
   try{const res=await api(endpoint('/frame'));if(t!==version)return;
-    if(res.status===200){const blob=await res.blob();if(t!==version)return;
-      if(typeof createImageBitmap==='function'){const bmp=await createImageBitmap(blob);if(t===version){ctx.drawImage(bmp,0,0,256,384);lastFrame=Date.now();}bmp.close();}
-      else{const url=URL.createObjectURL(blob);try{const img=new Image();img.src=url;await img.decode();if(t===version){ctx.drawImage(img,0,0,256,384);lastFrame=Date.now();}}finally{URL.revokeObjectURL(url);}}
-    }
+    if(res.status===200)await renderFrame(await res.blob(),t);
   }catch(e){if(t!==version)return;if(e.status===404||e.status===403){end('Room expired or cloud restarted. Create a new room.');return;}delayed=true;}
-  if(t===version)setTimeout(()=>frameLoop(t),delayed?250:20);
+  if(t===version&&!streamReady)setTimeout(()=>frameLoop(t),delayed?250:20);
 }
 async function poll(t){
   if(t!==version||!key)return;
@@ -100,7 +137,8 @@ async function poll(t){
     if(d.stopped||s.event==='error'||p.event==='error'){end('Cloud emulator stopped: '+(s.message||p.message||'session ended'));return;}
     const ready=s.event==='stats'||s.event==='linked';
     status(ready?(d.guest?'Player '+d.player+' · Both players connected. Open local multiplayer in the game.':'Player 1 · Waiting for Player 2. Share the private invite.'):'Starting cloud emulator…');
-    $('stats').textContent='Your console: '+(s.fps??'—')+' FPS · Other console: '+(p.fps??'—')+' FPS\nDS packets sent / received: '+(s.sent??0)+' / '+(s.received??0)+(lastFrame&&Date.now()-lastFrame>1500?'\nVideo delayed — check internet connection.':'');
+    const elapsed=(Date.now()-streamSample)/1000,displayFps=elapsed>0?Math.round(streamFrames/elapsed):0;streamFrames=0;streamSample=Date.now();
+    $('stats').textContent='Your console: '+(s.fps??'—')+' FPS · Other console: '+(p.fps??'—')+' FPS · Video: '+displayFps+' FPS ('+streamMode+')\nDS packets sent / received: '+(s.sent??0)+' / '+(s.received??0)+(lastFrame&&Date.now()-lastFrame>1500?'\nVideo delayed — check internet connection.':'');
   }catch(e){if(t!==version)return;if(e.status===404||e.status===403){end('Room expired or cloud restarted.');return;}status('Cloud connection interrupted. Retrying…');}
   if(t===version)setTimeout(()=>poll(t),1000);
 }
@@ -110,6 +148,7 @@ async function sendInput(force=false){
   if(!key||!role||busy||inputBusy)return;
   const t=version,s=JSON.stringify({mask:controlsMask(),x,y,touch});
   if(!force&&!dirty&&lastInput===s)return;
+  if(streamReady&&streamSocket?.readyState===WebSocket.OPEN){try{if(streamSocket.bufferedAmount<4096){streamSocket.send(s);dirty=false;lastInput=s;}return;}catch{}}
   dirty=false;lastInput=s;inputBusy=true;
   try{await api(endpoint('/input'),{method:'POST',headers:{'Content-Type':'application/json'},body:s});}catch{dirty=true;}finally{inputBusy=false;if(dirty&&t===version)setTimeout(()=>sendInput(),20);}
 }

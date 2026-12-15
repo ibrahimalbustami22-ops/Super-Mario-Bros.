@@ -2,7 +2,7 @@
 import asyncio, hmac, json, multiprocessing as mp, os, queue, re, secrets, shutil, tempfile, threading, time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from native_host import Room, worker, free_ports
 
@@ -106,7 +106,10 @@ def find(code):
     return s
 
 def player(req,code,host_only=False):
-    s=find(code);token=auth_header(req)
+    return player_token(code,auth_header(req),host_only)
+
+def player_token(code,token,host_only=False):
+    s=find(code)
     with s.mutex:
         if s.closed:raise HTTPException(404,"Room closed")
         i=next((i for i,k in enumerate(s.keys) if equal(k,token)),None)
@@ -229,18 +232,67 @@ def status(code:str,req:Request):
     if any(p.exitcode not in (None,0) for p in s.processes):s.stop_event.set()
     return {"player":i+1,"stopped":s.stop_event.is_set(),"stats":dict(s.room.stats[i]),"peer":dict(s.room.stats[1-i]),"guest":s.guest is not None}
 
-@app.post("/api/rooms/{code}/input")
-async def input_state(code:str,req:Request):
-    s,i=player(req,code);d=await body_json(req,512)
+def apply_input(s,i,d,token):
+    if not isinstance(d,dict):raise HTTPException(400,"Expected JSON input")
     mask,x,y,touch=d.get("mask"),d.get("x"),d.get("y"),d.get("touch")
     if not all(type(v) is int for v in (mask,x,y)) or not 0<=mask<=4095 or abs(x)>32767 or abs(y)>32767 or type(touch) is not bool:raise HTTPException(400,"Invalid input")
-    if not s.room:raise HTTPException(409,"Game not started")
     now=time.monotonic()
     with s.mutex:
-        if now-s.last_input[i]<.008:return Response(status_code=204)
+        if s.closed or not equal(token,s.keys[i]) or (i==1 and not s.guest):raise HTTPException(403,"Private player key not accepted")
+        if not s.room:raise HTTPException(409,"Game not started")
+        if now-s.last_input[i]<.008:return
         s.last_input[i]=now
         with s.room.states[i].get_lock():s.room.states[i][:]=[mask,x,y,int(touch),int(now*1000)]
+
+@app.post("/api/rooms/{code}/input")
+async def input_state(code:str,req:Request):
+    token=auth_header(req);s,i=player_token(code,token)
+    d=await body_json(req,512);apply_input(s,i,d,token)
     return Response(status_code=204)
+
+@app.websocket("/api/rooms/{code}/stream")
+async def stream(ws:WebSocket,code:str):
+    # Browser must be the configured app origin, and must prove its private room key.
+    if ws.headers.get("origin")!=ORIGIN:
+        await ws.close(code=1008);return
+    await ws.accept()
+    tasks=[]
+    try:
+        raw=await asyncio.wait_for(ws.receive_text(),timeout=5)
+        if len(raw)>256:raise ValueError("Authentication message too large")
+        data=json.loads(raw);token=data.get("key") if isinstance(data,dict) else None
+        if not isinstance(token,str) or len(token)>128:raise ValueError("Invalid key")
+        sess,i=player_token(code,token)
+        if not sess.room:raise ValueError("Game not started")
+        await ws.send_json({"ready":True})
+        async def send_frames():
+            last=-1
+            while True:
+                with sess.mutex:
+                    if sess.closed or not equal(token,sess.keys[i]) or sess.stop_event.is_set():return
+                    room=sess.room
+                with room.cv:
+                    version,img=room.versions[i],room.images[i]
+                if img and version!=last:
+                    await asyncio.wait_for(ws.send_bytes(img),timeout=2)
+                    last=version
+                await asyncio.sleep(.012)
+        async def receive_inputs():
+            while True:
+                raw=await ws.receive_text()
+                if len(raw)>512:raise ValueError("Input message too large")
+                data=json.loads(raw);session,index=player_token(code,token)
+                apply_input(session,index,data,token)
+        tasks=[asyncio.create_task(send_frames()),asyncio.create_task(receive_inputs())]
+        done,_=await asyncio.wait(tasks,return_when=asyncio.FIRST_COMPLETED)
+        for task in done:task.result()
+    except (WebSocketDisconnect,HTTPException,ValueError,TypeError,KeyError,RuntimeError,asyncio.TimeoutError):
+        pass
+    finally:
+        for task in tasks:task.cancel()
+        if tasks:await asyncio.gather(*tasks,return_exceptions=True)
+        try:await ws.close()
+        except (RuntimeError,WebSocketDisconnect):pass
 
 @app.delete("/api/rooms/{code}")
 def leave(code:str,req:Request):

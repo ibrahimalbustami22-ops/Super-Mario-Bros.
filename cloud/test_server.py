@@ -1,5 +1,5 @@
 """API tests with a fake native core. No commercial ROMs or live Firebase credentials needed."""
-import os, tempfile, time
+import os, tempfile, time, threading
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -12,7 +12,7 @@ def fake_uid(req):
 def fake_start(self):
     if self.received!=self.size:raise server.HTTPException(409,"Game upload incomplete")
     self.stop_event=server.CTX.Event()
-    self.room=SimpleNamespace(states=[server.CTX.Array("q",[0]*5),server.CTX.Array("q",[0]*5)],images=[b"one",b"two"],stats=[{"fps":60},{"fps":60}],frames=[],reports=__import__("queue").Queue())
+    self.room=SimpleNamespace(states=[server.CTX.Array("q",[0]*5),server.CTX.Array("q",[0]*5)],images=[b"one",b"two"],versions=[1,1],cv=threading.Condition(),stats=[{"fps":60},{"fps":60}],frames=[],reports=__import__("queue").Queue())
     self.room.reports.close=lambda:None;self.room.reports.cancel_join_thread=lambda:None
 
 def hdr(k):return {"Authorization":"Bearer "+k}
@@ -42,6 +42,30 @@ def main():
             assert c.post(base+"/join",headers=hdr("firebase-player3"),json={"invite":info["invite"]}).status_code==409
             assert c.get(base+"/frame",headers=host).content==b"one"
             assert c.get(base+"/frame",headers=guest).content==b"two"
+            # Streaming authenticates before exposing the correct player's frame.
+            with c.websocket_connect(base+"/stream",headers={"origin":server.ORIGIN}) as ws:
+                ws.send_json({"key":info["key"]})
+                assert ws.receive_json()=={"ready":True}
+                assert ws.receive_bytes()==b"one"
+                ws.send_json({"mask":32,"x":0,"y":0,"touch":False})
+                for _ in range(20):
+                    if sess.room.states[0][0]==32:break
+                    time.sleep(.01)
+                assert sess.room.states[0][0]==32
+                with sess.room.cv:sess.room.images[0]=b"new";sess.room.versions[0]+=1
+                assert ws.receive_bytes()==b"new"
+            with c.websocket_connect(base+"/stream",headers={"origin":server.ORIGIN}) as ws:
+                ws.send_json({"key":g.json()["key"]})
+                assert ws.receive_json()=={"ready":True}
+                assert ws.receive_bytes()==b"two"
+            with c.websocket_connect(base+"/stream",headers={"origin":server.ORIGIN}) as ws:
+                ws.send_json({"key":"wrong"})
+                assert ws.receive()["type"]=="websocket.close"
+            from starlette.websockets import WebSocketDisconnect
+            try:
+                with c.websocket_connect(base+"/stream",headers={"origin":"https://wrong.invalid"}):raise AssertionError("Origin check failed")
+            except WebSocketDisconnect:pass
+            with sess.mutex:sess.last_input[0]=0.
             assert c.get(base+"/frame",headers=hdr("invalid")).status_code==403
             for headers,mask in [(host,256),(guest,1)]:
                 r=c.post(base+"/input",headers=headers,json={"mask":mask,"x":0,"y":0,"touch":False})

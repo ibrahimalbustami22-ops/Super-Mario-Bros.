@@ -7,4 +7,4 @@ RUN pip install --no-cache-dir -r requirements.txt && python -c "from native_hos
 RUN useradd --create-home --uid 10001 ds && chown -R ds:ds /app
 USER ds
 EXPOSE 8080
-CMD ["sh","-c","exec uvicorn server:app --host 0.0.0.0 --port ${PORT:-8080} --workers 1 --no-access-log"]
+CMD ["sh","-c","exec uvicorn server:app --host 0.0.0.0 --port ${PORT:-8080} --workers 1 --ws websockets --ws-max-size 4096 --ws-max-queue 4 --no-access-log"]

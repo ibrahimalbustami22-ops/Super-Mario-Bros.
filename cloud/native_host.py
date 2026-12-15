@@ -79,7 +79,7 @@ class Core:
         self.pid=pid; self.state=state; self.frame_q=frame_q; self.report_q=report_q; self.net=None;self.frame_time=None; self.pixel=0;self.last_frame=0.;self.frame_count=0;self.tx=0;self.rx=0;self.drop=0;self.active=False;self.fatal='';self.last_report=0.;self.options={};self.refs=[];self.running=True;self.loaded=False;self.ready=False
         self.dir=Path(session_dir)/f'player-{pid+1}';self.dir.mkdir(parents=True,exist_ok=True);self.system_dir=Path(session_dir)/'system';self.system_dir.mkdir(exist_ok=True)
         self.strings={9:os.fsencode(self.system_dir),30:os.fsencode(self.dir),31:os.fsencode(self.dir),38:f'DS-Library-P{pid+1}'.encode()}
-        self.overrides={b'melonds_mac_address_mode':b'from-username',b'melonds_render_mode':b'software',b'melonds_network_mode':b'disabled',b'melonds_screen_layout1':b'top-bottom',b'melonds_number_of_screen_layouts':b'1',b'melonds_screen_gap':b'0',b'melonds_touch_mode':b'touch',b'melonds_show_cursor':b'disabled'}
+        self.overrides={b'melonds_jit_enable':b'enabled',b'melonds_mac_address_mode':b'from-username',b'melonds_render_mode':b'software',b'melonds_network_mode':b'disabled',b'melonds_screen_layout1':b'top-bottom',b'melonds_number_of_screen_layouts':b'1',b'melonds_screen_gap':b'0',b'melonds_touch_mode':b'touch',b'melonds_show_cursor':b'disabled'}
         self.sock=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);self.sock.setsockopt(socket.SOL_SOCKET,socket.SO_RCVBUF,512*1024);self.sock.bind(('127.0.0.1',net_port));self.sock.setblocking(False);self.peer=('127.0.0.1',peer_port)
         self.lib=C.CDLL(str(core));self.configure_abi();self.attach_callbacks()
         self.rom=Path(rom);self.rom_path=os.fsencode(self.rom);self.lib.retro_init();self.inited=True
@@ -168,7 +168,8 @@ class Core:
     def video(self,data,w,h,pitch):
         if not data or not w or not h or w>1024 or h>1024:return
         now=time.monotonic()
-        if now-self.last_frame<1/24:return
+        # Capture about every other frame on a 60 Hz DS. Allow small timing jitter.
+        if now-self.last_frame<1/32:return
         self.last_frame=now
         try:
             n=pitch*h
@@ -256,7 +257,7 @@ def encode_image(frame):
     if pixel==1:im=Image.frombytes('RGB',(w,h),raw,'raw','BGRX',pitch,1)
     elif pixel==2:im=Image.frombytes('RGB',(w,h),raw,'raw','BGR;16',pitch,1)
     else:im=Image.frombytes('RGB',(w,h),raw,'raw','BGR;15',pitch,1)
-    b=io.BytesIO();im.save(b,'JPEG',quality=78,subsampling=0);return b.getvalue()
+    b=io.BytesIO();im.save(b,'JPEG',quality=64,subsampling=2);return b.getvalue()
 
 class Room:
     def __init__(self,states,frames,reports,stop):

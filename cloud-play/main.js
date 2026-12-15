@@ -52,7 +52,7 @@ async function host(){
     status('Starting cloud service…');
     const result=await (await api('/api/rooms',json({size:file.size}),true)).json();
     active(t);code=result.code;key=result.key;
-    const chunk=4*1024*1024;
+    const chunk=512*1024;
     for(let offset=0;offset<file.size;offset+=chunk){
       active(t);status('Uploading game to private cloud session: '+Math.round(offset*100/file.size)+'%');
       const blob=file.slice(offset,offset+chunk);

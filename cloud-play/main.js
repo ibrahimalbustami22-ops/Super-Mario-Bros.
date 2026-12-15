@@ -1,16 +1,15 @@
 import {initializeApp} from 'https://www.gstatic.com/firebasejs/11.10.0/firebase-app.js';
-import {getAuth,signInAnonymously} from 'https://www.gstatic.com/firebasejs/11.10.0/firebase-auth.js';
-import {getDatabase,ref,set,get,onValue,remove,onDisconnect,serverTimestamp} from 'https://www.gstatic.com/firebasejs/11.10.0/firebase-database.js';
-import {CLOUD_URL} from './config.js';
+import {initializeAuth,inMemoryPersistence,signInAnonymously} from 'https://www.gstatic.com/firebasejs/11.10.0/firebase-auth.js';
+import {CLOUD_URL} from './config.js?v=joinfix-1';
 const $=id=>document.getElementById(id);
 const status=text=>{$('status').textContent=text;};
 const config={apiKey:'AIzaSyAjJBrkf-o5lhCZZDRLnLKEVdmDx9N94wo',authDomain:'nintendo-ds-online.firebaseapp.com',databaseURL:'https://nintendo-ds-online-default-rtdb.firebaseio.com',projectId:'nintendo-ds-online',appId:'1:157232469508:web:e4c600db85e7d504254751'};
-const path=code=>'dsCloudRooms/'+code;
-const roomCode=value=>String(value).trim().match(/(?:#room=|^)([a-f0-9]{32})$/i)?.[1].toLowerCase()||'';
+// Private invite = opaque room ID plus server-generated secret. The server verifies both.
+function parseInvite(value){const match=String(value).trim().match(/(?:#room=|^)([a-f0-9]{32})\.([A-Za-z0-9_-]{32})$/i);return match?{code:match[1].toLowerCase(),secret:match[2]}:null;}
 const cloud=CLOUD_URL.trim().replace(/\/+$/,'');
 let cloudReady=false;
 try{const u=new URL(cloud);cloudReady=u.protocol==='https:'&&u.pathname==='/'&&!u.username&&!u.password&&!u.search&&!u.hash;}catch{}
-let user,db,library,games=[],file=null,role=null,key='',code='',busy=false,version=0,roomRef=null,disconnect=null,unsub=null,inputBusy=false,dirty=true,lastInput='',lastFrame=0;
+let user,library,games=[],file=null,role=null,key='',code='',busy=false,version=0,inputBusy=false,dirty=true,lastInput='',lastFrame=0;
 let selection=0;const canvas=$('screen'),ctx=canvas.getContext('2d',{alpha:false});ctx.imageSmoothingEnabled=false;
 let keyboard=0,pad=0,pointers=new Map(),touchId=null,x=0,y=0,touch=false;
 function update(){
@@ -24,8 +23,8 @@ async function readLibrary(){
     for(const g of games){const o=document.createElement('option');o.value=g.sha256;o.textContent=g.name;$('game').append(o);}
   }catch{}
 }
-$('game').onchange=async()=>{const seq=++selection;file=null;$('file').value='';update();try{const k=$('game').value;if(!k)return;const f=await rec(k);if(seq!==selection)return;if(!(f instanceof Blob)||!f.size)throw Error('Game file not found. Select it manually.');file=f;status('Game selected.');}catch(e){status(e.message);}finally{update();}};
-$('file').onchange=()=>{selection++;const f=$('file').files[0];file=f&&/\.nds$/i.test(f.name)?f:null;$('game').value='';if(file)status('Game selected.');update();};
+$('game').onchange=async()=>{const seq=++selection;file=null;$('file').value='';update();try{const k=$('game').value;if(!k)return;const f=await rec(k);if(seq!==selection)return;if(!(f instanceof Blob)||!f.size)throw Error('Game file not found. Select it manually.');file=f;if(user&&cloudReady)status('Game selected.');}catch(e){status(e.message);}finally{update();}};
+$('file').onchange=()=>{selection++;const f=$('file').files[0];file=f&&/\.nds$/i.test(f.name)?f:null;$('game').value='';if(file&&user&&cloudReady)status('Game selected.');update();};
 async function api(endpoint,opts={},firebase=false){
   if(!cloudReady)throw Error('Cloud service URL has not been configured');
   const token=firebase?await user.getIdToken():key;
@@ -60,34 +59,28 @@ async function host(){
       active(t);
     }
     status('Booting both DS consoles…');await api(endpoint('/start'),{method:'POST'});active(t);
-    roomRef=ref(db,path(code));await set(roomRef,{host:user.uid,createdAt:serverTimestamp(),invite:result.invite});active(t);
-    disconnect=onDisconnect(roomRef);await disconnect.remove();active(t);
-    const link=new URL(location.href);link.hash='room='+code;link.search='';$('roomLink').value=link.href;$('copy').disabled=false;
+    const link=new URL(location.href);link.hash='room='+code+'.'+result.invite;link.search='';$('roomLink').value=link.href;$('copy').disabled=false;
     status('Private room ready. Copy the invite for Player 2.');
     play(t);
   }catch(e){if(t===version)await end('Could not host: '+e.message);}
 }
 async function join(){
-  if($('join').disabled)return;const c=roomCode($('joinCode').value);if(!c){status('Enter a room code or invite link.');return;}
-  role='guest';busy=true;const t=++version;code=c;update();display();
+  if($('join').disabled)return;
+  const invite=parseInvite($('joinCode').value);
+  if(!invite){status('Paste the full private invite link from Player 1. Old room codes no longer work.');return;}
+  role='guest';busy=true;const t=++version;code=invite.code;update();display();
   try{
-    status('Finding the Firebase room…');roomRef=ref(db,path(code));
-    await set(ref(db,path(code)+'/guest'),user.uid);active(t);
-    const room=(await get(roomRef)).val();
-    if(!room||room.guest!==user.uid||!room.invite)throw Error('Room not found or occupied');
-    status('Opening your cloud console…');
-    const result=await (await api(endpoint('/join'),json({invite:room.invite}),true)).json();active(t);key=result.key;
-    $('roomLink').value=location.origin+location.pathname+'#room='+code;
-    unsub=onValue(roomRef,s=>{if(t===version&&!s.exists())end('The host closed the room.');},e=>{if(t===version)end('Firebase room unavailable: '+e.message);});
+    status('Connecting to your private cloud console…');
+    const result=await (await api(endpoint('/join'),json({invite:invite.secret}),true)).json();active(t);key=result.key;
+    $('roomLink').value=location.origin+location.pathname+'#room='+code+'.'+invite.secret;
     play(t);
   }catch(e){if(t===version)await end('Could not join: '+e.message);}
 }
 async function end(message='Left room.'){
-  const oldRole=role,oldKey=key,oldCode=code,oldRef=roomRef,oldDisconnect=disconnect;
-  version++;role=null;key='';code='';busy=false;roomRef=null;disconnect=null;unsub?.();unsub=null;
+  const oldKey=key,oldCode=code;
+  version++;role=null;key='';code='';busy=false;
   resetControls();$('play').hidden=true;$('room').hidden=true;$('setup').hidden=false;status(message);update();
   if(oldKey&&oldCode){try{await fetch(cloud+'/api/rooms/'+oldCode,{method:'DELETE',headers:{Authorization:'Bearer '+oldKey},cache:'no-store',referrerPolicy:'no-referrer'});}catch{}}
-  if(oldRole==='host'&&oldRef){try{await remove(oldRef);await oldDisconnect?.cancel();}catch{}}
 }
 $('host').onclick=host;$('join').onclick=join;$('leave').onclick=()=>end();
 $('copy').onclick=async()=>{try{await navigator.clipboard.writeText($('roomLink').value);status('Invite copied.');}catch{$('roomLink').select();status('Copy the selected invite.');}};
@@ -135,8 +128,8 @@ for(const n of ['pointerup','pointercancel','lostpointercapture'])canvas.addEven
 window.addEventListener('blur',()=>{resetControls();changed();});document.addEventListener('visibilitychange',()=>{if(document.hidden){resetControls();changed();}});
 function gamepad(){let m=0;try{const g=[...(navigator.getGamepads?.()||[])].find(p=>p?.connected&&p.mapping==='standard');if(g&&!document.hidden){const map={0:0,1:8,2:1,3:9,4:10,5:11,8:2,9:3,12:4,13:5,14:6,15:7};for(const [b,bit] of Object.entries(map))if(g.buttons[b]?.pressed)m|=1<<bit;if(g.axes[0]<-.45)m|=1<<6;if(g.axes[0]>.45)m|=1<<7;if(g.axes[1]<-.45)m|=1<<4;if(g.axes[1]>.45)m|=1<<5;}}catch{}if(m!==pad){pad=m;changed();}requestAnimationFrame(gamepad);}
 requestAnimationFrame(gamepad);setInterval(()=>sendInput(true),100);
-const invite=roomCode(location.hash);if(invite)$('joinCode').value=invite;
+const invite=parseInvite(location.hash);if(invite)$('joinCode').value=invite.code+'.'+invite.secret;
 try{
-  await readLibrary();const app=initializeApp(config);db=getDatabase(app);user=(await signInAnonymously(getAuth(app))).user;
+  await readLibrary();const app=initializeApp(config);const auth=initializeAuth(app,{persistence:inMemoryPersistence});user=(await signInAnonymously(auth)).user;
   status(!cloudReady?'Cloud server is not deployed/configured yet. Follow the setup instructions.':invite?'Private invite ready. Select Join room.':'Firebase ready. Create or join a private room.');update();
 }catch(e){status('Firebase connection failed: '+e.message);}

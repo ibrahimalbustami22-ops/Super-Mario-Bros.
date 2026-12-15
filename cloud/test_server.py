@@ -20,7 +20,7 @@ def hdr(k):return {"Authorization":"Bearer "+k}
 def main():
     with tempfile.TemporaryDirectory() as d:
         core=Path(d)/"fake.so";core.touch()
-        with patch.object(server,"CORE",core),patch.object(server,"firebase_uid",fake_uid),patch.object(server.Session,"start",fake_start),TestClient(server.app) as c:
+        with patch.object(server,"CORE",core),patch.object(server,"MAX_ROOMS",1),patch.object(server,"firebase_uid",fake_uid),patch.object(server.Session,"start",fake_start),TestClient(server.app) as c:
             assert c.get("/").json()["coreReady"]
             assert c.post("/api/rooms",json={"size":512}).status_code==401
             assert c.post("/api/rooms",headers=hdr("firebase-player1"),json={"size":10}).status_code==400
@@ -49,6 +49,19 @@ def main():
             assert sess.room.states[0][0]==256 and sess.room.states[1][0]==1
             assert c.get(base+"/status",headers=guest).json()["player"]==2
             assert c.delete(base,headers=guest).status_code==204
+            assert folder.exists() and not c.get(base+"/status",headers=host).json()["guest"]
+            assert c.get(base+"/status",headers=guest).status_code==403
+            assert sess.room.states[1][0]==0
+            next_guest=c.post(base+"/join",headers=hdr("firebase-player3"),json={"invite":info["invite"]})
+            assert next_guest.status_code==200,next_guest.text
+            guest2=hdr(next_guest.json()["key"])
+            assert guest2!=guest
+            with sess.mutex:sess.seen[1]=time.monotonic()-server.GUEST_IDLE-1
+            server.sweep()
+            assert c.get(base+"/status",headers=guest2).status_code==403
+            assert not c.get(base+"/status",headers=host).json()["guest"]
+            assert c.post(base+"/join",headers=hdr("firebase-player4"),json={"invite":info["invite"]}).status_code==200
+            assert c.delete(base,headers=host).status_code==204
             assert not folder.exists() and not server.rooms
             assert c.get(base+"/status",headers=host).status_code==404
     print("PASS: authentication gate, size/offset validation, capacity limit, two distinct players, independent controls and screens, invite check, room cleanup.")

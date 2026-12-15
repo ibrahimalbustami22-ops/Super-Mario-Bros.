@@ -13,6 +13,7 @@ MAX_ROOMS=max(1,min(4,int(os.getenv("MAX_ROOMS","1"))))
 MAX_BYTES=128*1024*1024
 CHUNK=4*1024*1024
 IDLE=120
+GUEST_IDLE=30
 MAX_LIFETIME=7200
 CTX=mp.get_context("spawn")
 rooms={}
@@ -68,6 +69,12 @@ class Session:
                 p.start();self.processes.append(p)
         except BaseException:
             self.stop_event.set();raise
+    def release_guest(self):
+        # Called with mutex held. Keep Player 1 and both running consoles alive.
+        self.guest=None;self.seen[1]=None;self.keys[1]=secrets.token_urlsafe(32)
+        self.last_frame[1]=0.;self.last_input[1]=0.
+        if self.room:
+            with self.room.states[1].get_lock():self.room.states[1][:]=[0,0,0,0,0]
     def terminate(self):
         with self.mutex:
             self.closed=True
@@ -100,10 +107,10 @@ def find(code):
 
 def player(req,code,host_only=False):
     s=find(code);token=auth_header(req)
-    i=next((i for i,k in enumerate(s.keys) if equal(k,token)),None)
-    if i is None or (host_only and i!=0) or (i==1 and not s.guest):raise HTTPException(403,"Private player key not accepted")
     with s.mutex:
         if s.closed:raise HTTPException(404,"Room closed")
+        i=next((i for i,k in enumerate(s.keys) if equal(k,token)),None)
+        if i is None or (host_only and i!=0) or (i==1 and not s.guest):raise HTTPException(403,"Private player key not accepted")
         s.seen[i]=time.monotonic()
     return s,i
 
@@ -111,10 +118,12 @@ def sweep():
     now=time.monotonic()
     with lock:sessions=list(rooms.values())
     for s in sessions:
-        if s.closed:continue
-        expired=now-s.created>MAX_LIFETIME or any(t is not None and now-t>IDLE for t in s.seen)
-        if not expired and s.stop_event and s.stop_event.is_set():
-            expired=now-max(t for t in s.seen if t is not None)>15
+        with s.mutex:
+            if s.closed:continue
+            if s.guest and s.seen[1] is not None and now-s.seen[1]>GUEST_IDLE:s.release_guest()
+            expired=now-s.created>MAX_LIFETIME or now-s.seen[0]>IDLE
+            if not expired and s.stop_event and s.stop_event.is_set():
+                expired=now-max(t for t in s.seen if t is not None)>15
         if expired:retire(s)
 
 async def cleaner():
@@ -196,7 +205,9 @@ async def join(code:str,req:Request):
     with s.mutex:
         if s.closed or not s.room or s.stop_event.is_set() or not equal(s.invite,d.get("invite")):raise HTTPException(403,"Invite invalid or room not ready")
         if uid==s.host:raise HTTPException(409,"Host and guest need separate browser sessions")
-        if s.guest and s.guest!=uid:raise HTTPException(409,"Room already has two players")
+        if s.guest and s.guest!=uid:
+            if s.seen[1] is not None and time.monotonic()-s.seen[1]>GUEST_IDLE:s.release_guest()
+            else:raise HTTPException(409,"Player 2 is already connected. Have them leave, or wait 30 seconds after they disconnect.")
         s.guest=uid;s.seen[1]=time.monotonic()
         return {"key":s.keys[1],"player":2}
 
@@ -233,5 +244,9 @@ async def input_state(code:str,req:Request):
 
 @app.delete("/api/rooms/{code}")
 def leave(code:str,req:Request):
-    s,_=player(req,code);retire(s)
+    s,i=player(req,code)
+    if i==0:retire(s)
+    else:
+        with s.mutex:
+            if equal(auth_header(req),s.keys[1]):s.release_guest()
     return Response(status_code=204)

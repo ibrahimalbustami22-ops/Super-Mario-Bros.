@@ -1,0 +1,237 @@
+"""Cloud-hosted DS Library multiplayer. No ROMs bundled; private ephemeral sessions."""
+import asyncio, hmac, json, multiprocessing as mp, os, queue, re, secrets, shutil, tempfile, threading, time
+from contextlib import asynccontextmanager
+from pathlib import Path
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.middleware.cors import CORSMiddleware
+from native_host import Room, worker, free_ports
+
+PROJECT=os.getenv("FIREBASE_PROJECT_ID","nintendo-ds-online")
+ORIGIN=os.getenv("APP_ORIGIN","https://ibrahimalbustami22-ops.github.io")
+CORE=Path(os.getenv("CORE_PATH","/app/core/melondsds_libretro.so"))
+MAX_ROOMS=max(1,min(4,int(os.getenv("MAX_ROOMS","1"))))
+MAX_BYTES=128*1024*1024
+CHUNK=4*1024*1024
+IDLE=120
+MAX_LIFETIME=7200
+CTX=mp.get_context("spawn")
+rooms={}
+lock=threading.RLock()
+verify_lock=threading.Lock()
+code_re=re.compile(r"^[0-9a-f]{32}$")
+
+def auth_header(req):
+    value=req.headers.get("authorization","")
+    if not value.startswith("Bearer ") or len(value)>8192:raise HTTPException(401,"Authentication required")
+    return value[7:]
+
+def firebase_uid(req):
+    # Firebase ID tokens only, not service-account credentials. Verify signature and audience.
+    from google.oauth2.id_token import verify_firebase_token
+    from google.auth.transport.requests import Request as GoogleRequest
+    from cachecontrol import CacheControl
+    import requests
+    global _google_request
+    try:
+        with verify_lock:
+            try: transport=_google_request
+            except NameError:
+                transport=_google_request=GoogleRequest(session=CacheControl(requests.Session()))
+        data=verify_firebase_token(auth_header(req),transport,audience=PROJECT)
+        uid=data.get("sub")
+        if data.get("iss")!="https://securetoken.google.com/"+PROJECT or not isinstance(uid,str) or not 0<len(uid)<=128:raise ValueError("Invalid issuer/subject")
+        return uid
+    except HTTPException:raise
+    except Exception:raise HTTPException(401,"Invalid or expired Firebase sign-in")
+
+def equal(a,b):
+    return isinstance(a,str) and isinstance(b,str) and hmac.compare_digest(a,b)
+
+class Session:
+    def __init__(self,uid,size):
+        self.code=secrets.token_hex(16);self.host=uid;self.guest=None
+        self.invite=secrets.token_urlsafe(24);self.keys=[secrets.token_urlsafe(32),secrets.token_urlsafe(32)]
+        self.size=size;self.received=0
+        self.directory=Path(tempfile.mkdtemp(prefix="ds-room-"));self.rom=self.directory/"game.nds";self.rom.touch()
+        self.created=time.monotonic();self.seen=[self.created,None];self.last_frame=[0.,0.];self.last_input=[0.,0.]
+        self.room=None;self.processes=[];self.stop_event=None;self.mutex=threading.RLock();self.closed=False
+    def start(self):
+        if self.room:return
+        if self.received!=self.size:raise HTTPException(409,"Game upload is incomplete")
+        if not CORE.is_file():raise HTTPException(503,"Native emulator is not installed")
+        self.stop_event=CTX.Event();states=[CTX.Array("q",[0,0,0,0,0],lock=True) for _ in range(2)]
+        frames=[CTX.Queue(2) for _ in range(2)];reports=CTX.Queue(100);barrier=CTX.Barrier(2);ports=free_ports()
+        self.room=Room(states,frames,reports,self.stop_event)
+        try:
+            for i in range(2):
+                p=CTX.Process(target=worker,args=(str(CORE),str(self.rom),i,ports[i],ports[1-i],states[i],frames[i],reports,str(self.directory),barrier,self.stop_event))
+                p.start();self.processes.append(p)
+        except BaseException:
+            self.stop_event.set();raise
+    def terminate(self):
+        with self.mutex:
+            self.closed=True
+            if self.stop_event:self.stop_event.set()
+            for p in self.processes:
+                p.join(.7)
+                if p.is_alive():p.terminate();p.join(.7)
+                if p.is_alive():p.kill();p.join(.5)
+            if self.room:
+                for q in self.room.frames+[self.room.reports]:
+                    try:q.close();q.cancel_join_thread()
+                    except Exception:pass
+            shutil.rmtree(self.directory,ignore_errors=True)
+
+def retire(sess):
+    # Keep the reservation while cleanup is in progress, so replacement rooms don't overcommit CPU.
+    with lock:
+        if rooms.get(sess.code) is not sess or sess.closed:return
+        sess.closed=True
+    try:sess.terminate()
+    finally:
+        with lock:
+            if rooms.get(sess.code) is sess:rooms.pop(sess.code,None)
+
+def find(code):
+    if not code_re.fullmatch(code):raise HTTPException(404,"Room not found")
+    with lock:s=rooms.get(code)
+    if not s or s.closed:raise HTTPException(404,"Room expired or not found")
+    return s
+
+def player(req,code,host_only=False):
+    s=find(code);token=auth_header(req)
+    i=next((i for i,k in enumerate(s.keys) if equal(k,token)),None)
+    if i is None or (host_only and i!=0) or (i==1 and not s.guest):raise HTTPException(403,"Private player key not accepted")
+    with s.mutex:
+        if s.closed:raise HTTPException(404,"Room closed")
+        s.seen[i]=time.monotonic()
+    return s,i
+
+def sweep():
+    now=time.monotonic()
+    with lock:sessions=list(rooms.values())
+    for s in sessions:
+        if s.closed:continue
+        expired=now-s.created>MAX_LIFETIME or any(t is not None and now-t>IDLE for t in s.seen)
+        if not expired and s.stop_event and s.stop_event.is_set():
+            expired=now-max(t for t in s.seen if t is not None)>15
+        if expired:retire(s)
+
+async def cleaner():
+    while True:
+        await asyncio.sleep(5)
+        await asyncio.to_thread(sweep)
+
+@asynccontextmanager
+async def lifespan(app):
+    task=asyncio.create_task(cleaner())
+    yield
+    task.cancel()
+    with lock:sessions=list(rooms.values())
+    for s in sessions:await asyncio.to_thread(retire,s)
+
+app=FastAPI(lifespan=lifespan,docs_url=None,redoc_url=None,openapi_url=None)
+app.add_middleware(CORSMiddleware,allow_origins=[ORIGIN],allow_methods=["GET","POST","DELETE"],allow_headers=["Authorization","Content-Type"],max_age=600)
+
+@app.middleware("http")
+async def privacy(req,call_next):
+    response=await call_next(req)
+    response.headers["Cache-Control"]="no-store"
+    response.headers["Referrer-Policy"]="no-referrer"
+    response.headers["X-Content-Type-Options"]="nosniff"
+    return response
+
+@app.get("/")
+def health():
+    return {"service":"DS Library cloud multiplayer","coreReady":CORE.is_file()}
+
+async def bounded_body(req,limit):
+    raw=bytearray()
+    async for piece in req.stream():
+        if len(raw)+len(piece)>limit:raise HTTPException(413,"Request too large")
+        raw.extend(piece)
+    return bytes(raw)
+
+async def body_json(req,limit=2048):
+    try:d=json.loads(await bounded_body(req,limit))
+    except HTTPException:raise
+    except Exception:raise HTTPException(400,"Invalid JSON")
+    if not isinstance(d,dict):raise HTTPException(400,"Expected JSON object")
+    return d
+
+@app.post("/api/rooms")
+async def create_room(req:Request):
+    uid=await asyncio.to_thread(firebase_uid,req);d=await body_json(req)
+    n=d.get("size")
+    if type(n) is not int or not 512<=n<=MAX_BYTES:raise HTTPException(400,"Choose a DS file between 512 bytes and 128 MB")
+    if not CORE.is_file():raise HTTPException(503,"Cloud emulator not ready")
+    with lock:
+        if any(s.host==uid for s in rooms.values()):raise HTTPException(409,"You already have a room. Leave it or wait for it to expire.")
+        if len(rooms)>=MAX_ROOMS:raise HTTPException(503,"Cloud host is busy. Try again after the current game ends.")
+        s=Session(uid,n);rooms[s.code]=s
+    return {"code":s.code,"key":s.keys[0],"invite":s.invite}
+
+@app.post("/api/rooms/{code}/upload/{offset}")
+async def upload(code:str,offset:int,req:Request):
+    s,_=player(req,code,True)
+    if offset<0:raise HTTPException(400,"Invalid offset")
+    raw=await bounded_body(req,CHUNK)
+    with s.mutex:
+        if s.closed or s.room or offset!=s.received or not raw or offset+len(raw)>s.size:raise HTTPException(409,"Upload position invalid")
+        with s.rom.open("ab") as f:f.write(raw)
+        s.received+=len(raw)
+        return {"received":s.received}
+
+@app.post("/api/rooms/{code}/start")
+def start(code:str,req:Request):
+    s,_=player(req,code,True)
+    with s.mutex:
+        if s.closed:raise HTTPException(404,"Room closed")
+        s.start()
+    return {"started":True}
+
+@app.post("/api/rooms/{code}/join")
+async def join(code:str,req:Request):
+    uid=await asyncio.to_thread(firebase_uid,req);d=await body_json(req);s=find(code)
+    with s.mutex:
+        if s.closed or not s.room or s.stop_event.is_set() or not equal(s.invite,d.get("invite")):raise HTTPException(403,"Invite invalid or room not ready")
+        if uid==s.host:raise HTTPException(409,"Host and guest need separate browser sessions")
+        if s.guest and s.guest!=uid:raise HTTPException(409,"Room already has two players")
+        s.guest=uid;s.seen[1]=time.monotonic()
+        return {"key":s.keys[1],"player":2}
+
+@app.get("/api/rooms/{code}/frame")
+def frame(code:str,req:Request):
+    s,i=player(req,code)
+    if not s.room:raise HTTPException(409,"Game not started")
+    now=time.monotonic()
+    with s.mutex:
+        if now-s.last_frame[i]<.025:return Response(status_code=204)
+        s.last_frame[i]=now
+    img=s.room.images[i]
+    return Response(content=img or b"",status_code=200 if img else 204,media_type="image/jpeg" if img else None)
+
+@app.get("/api/rooms/{code}/status")
+def status(code:str,req:Request):
+    s,i=player(req,code)
+    if not s.room:return {"player":i+1,"stopped":False,"stats":{},"peer":{},"guest":False}
+    if any(p.exitcode not in (None,0) for p in s.processes):s.stop_event.set()
+    return {"player":i+1,"stopped":s.stop_event.is_set(),"stats":dict(s.room.stats[i]),"peer":dict(s.room.stats[1-i]),"guest":s.guest is not None}
+
+@app.post("/api/rooms/{code}/input")
+async def input_state(code:str,req:Request):
+    s,i=player(req,code);d=await body_json(req,512)
+    mask,x,y,touch=d.get("mask"),d.get("x"),d.get("y"),d.get("touch")
+    if not all(type(v) is int for v in (mask,x,y)) or not 0<=mask<=4095 or abs(x)>32767 or abs(y)>32767 or type(touch) is not bool:raise HTTPException(400,"Invalid input")
+    if not s.room:raise HTTPException(409,"Game not started")
+    now=time.monotonic()
+    with s.mutex:
+        if now-s.last_input[i]<.008:return Response(status_code=204)
+        s.last_input[i]=now
+        with s.room.states[i].get_lock():s.room.states[i][:]=[mask,x,y,int(touch),int(now*1000)]
+    return Response(status_code=204)
+
+@app.delete("/api/rooms/{code}")
+def leave(code:str,req:Request):
+    s,_=player(req,code);retire(s)
+    return Response(status_code=204)

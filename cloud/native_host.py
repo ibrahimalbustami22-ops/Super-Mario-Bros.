@@ -12,6 +12,39 @@ from urllib.parse import urlsplit, parse_qs
 ROOT=Path(__file__).resolve().parent
 BASE='https://buildbot.libretro.com/nightly/'
 MAX_FRAME=1024*1024
+
+class LatestFrameMailbox:
+    """One shared-memory frame slot; overwrite stale work rather than pickle raw video."""
+    def __init__(self,ctx,capacity=MAX_FRAME):
+        self.capacity=capacity;self.buffer=ctx.RawArray(C.c_ubyte,capacity)
+        self.meta=ctx.RawArray('q',5);self.lock=ctx.Lock();self.ready=ctx.Event()
+    def write_ptr(self,ptr,n,w,h,pitch,pixel):
+        if not 0<n<=self.capacity or not self.lock.acquire(False):raise queue.Full
+        try:
+            C.memmove(C.addressof(self.buffer),ptr,n)
+            self.meta[:]=[n,w,h,pitch,pixel];self.ready.set()
+        finally:self.lock.release()
+    def put_nowait(self,frame):
+        raw,w,h,pitch,pixel=frame;self.write_ptr(raw,len(raw),w,h,pitch,pixel)
+    def put(self,frame,timeout=None):
+        deadline=time.monotonic()+(timeout if timeout is not None else 1)
+        while True:
+            try:self.put_nowait(frame);return
+            except queue.Full:
+                if time.monotonic()>=deadline:raise
+                time.sleep(.001)
+    def get(self,timeout=None):
+        if not self.ready.wait(timeout):raise queue.Empty
+        if not self.lock.acquire(timeout=.05):raise queue.Empty
+        try:
+            if not self.ready.is_set():raise queue.Empty
+            n,w,h,pitch,pixel=self.meta[:]
+            raw=C.string_at(C.addressof(self.buffer),n);self.ready.clear()
+            return raw,w,h,pitch,pixel
+        finally:self.lock.release()
+    def close(self):pass
+    def cancel_join_thread(self):pass
+
 # libretro public ABI (libretro-common/include/libretro.h)
 ENV=C.CFUNCTYPE(C.c_bool,C.c_uint,C.c_void_p)
 VIDEO=C.CFUNCTYPE(None,C.c_void_p,C.c_uint,C.c_uint,C.c_size_t)
@@ -78,7 +111,7 @@ def download_core():
 
 class Core:
     def __init__(self,core,rom,pid,net_port,peer_port,state,frame_q,report_q,session_dir,video_mode=None):
-        self.video_mode=video_mode
+        self.video_mode=video_mode;self.cached_input=(0,0,0,0)
         self.pid=pid; self.state=state; self.frame_q=frame_q; self.report_q=report_q; self.net=None;self.frame_time=None; self.pixel=0;self.last_frame=0.;self.frame_count=0;self.tx=0;self.rx=0;self.drop=0;self.active=False;self.fatal='';self.last_report=0.;self.options={};self.refs=[];self.running=True;self.loaded=False;self.ready=False
         self.dir=Path(session_dir)/f'player-{pid+1}';self.dir.mkdir(parents=True,exist_ok=True);self.system_dir=Path(session_dir)/'system';self.system_dir.mkdir(exist_ok=True)
         self.strings={9:os.fsencode(self.system_dir),30:os.fsencode(self.dir),31:os.fsencode(self.dir),38:f'DS-Library-P{pid+1}'.encode()}
@@ -153,11 +186,14 @@ class Core:
             return False
         except Exception as e:
             self.fatal='Environment callback: '+str(e);return False
+    def refresh_input(self):
+        # Read once per emulated frame, not once per button queried by the core.
+        with self.state.get_lock():mask,x,y,t,stamp=self.state[:]
+        if time.monotonic()*1000-stamp>700:mask=0;t=0
+        self.cached_input=(mask,x,y,t)
     def input(self,port,device,index,id):
         if port!=0:return 0
-        # shared input snapshot: mask, x, y, touch, last update monotonic ms
-        with self.state.get_lock(): mask,x,y,t,stamp=self.state[:]
-        if time.monotonic()*1000-stamp>700:mask=0;t=0
+        mask,x,y,t=self.cached_input
         dev=device&255
         if dev==1:
             if id==256:return C.c_int16(mask&0xFFFF).value
@@ -178,7 +214,9 @@ class Core:
         try:
             n=pitch*h
             if n>8*1024*1024:return
-            raw=C.string_at(data,n);self.frame_q.put_nowait((raw,w,h,pitch,self.pixel))
+            if hasattr(self.frame_q,'write_ptr'):self.frame_q.write_ptr(data,n,w,h,pitch,self.pixel)
+            else:
+                raw=C.string_at(data,n);self.frame_q.put_nowait((raw,w,h,pitch,self.pixel))
         except queue.Full:pass
         except Exception as e:self.fatal='Video callback: '+str(e)
     def send(self,flags,data,size,dest):
@@ -220,7 +258,7 @@ class Core:
             self.receive()
             if self.net.poll:self.net.poll()
             if self.frame_time and self.frame_time.callback:self.frame_time.callback(round(1_000_000/self.fps))
-            self.lib.retro_run();frames+=1
+            self.refresh_input();self.lib.retro_run();frames+=1
             if self.fatal:raise RuntimeError(self.fatal)
             now=time.perf_counter()
             if now-last_report>=1.0:
@@ -272,22 +310,33 @@ class H264Encoder:
         self.av=av;self.index=0
         self.codec=av.CodecContext.create('libx264','w')
         c=self.codec;c.width=256;c.height=384;c.pix_fmt='yuv420p';c.time_base=Fraction(1,60)
-        c.framerate=Fraction(60,1);c.bit_rate=1000000;c.gop_size=15;c.max_b_frames=0;c.thread_count=1
-        c.options={'preset':'ultrafast','tune':'zerolatency','profile':'baseline','level':'3.1','x264-params':'repeat-headers=1:annexb=1:scenecut=0:open-gop=0:vbv-maxrate=1300:vbv-bufsize=130'}
+        c.framerate=Fraction(60,1);c.bit_rate=800000;c.gop_size=12;c.max_b_frames=0;c.thread_count=1
+        c.options={'preset':'ultrafast','tune':'zerolatency','profile':'baseline','level':'3.1','forced-idr':'1','x264-params':'repeat-headers=1:annexb=1:scenecut=0:open-gop=0:vbv-maxrate=1000:vbv-bufsize=100'}
         c.open()
-    def encode(self,frame):
-        im=frame_image(frame)
-        if im.size!=(256,384):
+    def encode(self,frame,force_keyframe=False):
+        raw,w,h,pitch,pixel=frame
+        # Direct raw frame -> FFmpeg conversion, avoiding Pillow's intermediate RGB copy.
+        if (w,h)==(256,384) and pixel in (0,1,2):
+            fmt={0:'rgb555le',1:'bgr0',2:'rgb565le'}[pixel]
+            f=self.av.VideoFrame(w,h,format=fmt);plane=f.planes[0];row=w*(4 if pixel==1 else 2)
+            if pitch==plane.line_size and len(raw)==plane.buffer_size:plane.update(raw)
+            elif pitch>=row and len(raw)>=pitch*h:
+                padded=bytearray(plane.buffer_size)
+                for y in range(h):padded[y*plane.line_size:y*plane.line_size+row]=raw[y*pitch:y*pitch+row]
+                plane.update(padded)
+            else:raise ValueError('Incomplete raw video frame')
+        else:
             from PIL import Image
-            im=im.resize((256,384),Image.Resampling.NEAREST)
-        f=self.av.VideoFrame.from_image(im);f.pts=self.index;f.time_base=Fraction(1,60);self.index+=1
+            im=frame_image(frame).resize((256,384),Image.Resampling.NEAREST);f=self.av.VideoFrame.from_image(im)
+        f.pts=self.index;f.time_base=Fraction(1,60);self.index+=1
+        if force_keyframe:f.pict_type=self.av.video.frame.PictureType.I
         return [(bool(p.is_keyframe),bytes(p)) for p in self.codec.encode(f)]
 
 class Room:
     def __init__(self,states,frames,reports,stop,video_modes=None):
         self.states=states;self.frames=frames;self.reports=reports;self.stop=stop;self.keys=[secrets.token_urlsafe(24) for _ in states];self.images=[None,None];self.stats=[{},{}];self.versions=[0,0];self.cv=threading.Condition()
         self.video_modes=video_modes;self.modes=[0,0];self.stream_epoch=[0,0]
-        self.h264_packets=[deque(maxlen=18),deque(maxlen=18)];self.h264_seq=[0,0]
+        self.h264_packets=[deque(maxlen=12),deque(maxlen=12)];self.h264_seq=[0,0];self.force_key=[False,False]
         for i in range(2):threading.Thread(target=self.encode_loop,args=(i,),daemon=True).start()
         threading.Thread(target=self.report_loop,daemon=True).start()
     def select_stream(self,i,mode,expected=None):
@@ -296,19 +345,28 @@ class Room:
             if expected is not None and self.stream_epoch[i]!=expected:return None
             self.stream_epoch[i]+=1;mode=int(bool(mode and self.video_modes is not None));self.modes[i]=mode
             if self.video_modes is not None:self.video_modes[i].value=mode
-            self.h264_packets[i].clear();self.images[i]=None;self.cv.notify_all()
+            self.h264_packets[i].clear();self.force_key[i]=bool(mode);self.images[i]=None;self.cv.notify_all()
             return self.stream_epoch[i]
+    def capture_rate(self,i,fps,epoch):
+        with self.cv:
+            if self.stream_epoch[i]!=epoch or self.modes[i]!=1:return None
+            self.video_modes[i].value=1 if fps==60 else 2
+            return fps
+    def request_keyframe(self,i,epoch):
+        with self.cv:
+            if self.stream_epoch[i]==epoch and self.modes[i]==1:self.force_key[i]=True
     def encode_loop(self,i):
         encoder=None;encoder_epoch=-1
         while not self.stop.is_set():
             try:frame=self.frames[i].get(timeout=.25)
             except queue.Empty:continue
             except (ValueError,OSError,EOFError):return
-            with self.cv:mode,epoch=self.modes[i],self.stream_epoch[i]
+            with self.cv:
+                mode,epoch=self.modes[i],self.stream_epoch[i];force=self.force_key[i];self.force_key[i]=False
             try:
                 if mode==1:
                     if encoder is None or encoder_epoch!=epoch:encoder=H264Encoder();encoder_epoch=epoch
-                    packets=encoder.encode(frame)
+                    packets=encoder.encode(frame,force_keyframe=force)
                     with self.cv:
                         if self.stream_epoch[i]!=epoch or self.modes[i]!=1:continue
                         for key,data in packets:

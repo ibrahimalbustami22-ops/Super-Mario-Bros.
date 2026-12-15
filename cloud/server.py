@@ -4,7 +4,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from native_host import Room, worker, free_ports
+from native_host import Room, worker, free_ports, LatestFrameMailbox
 
 PROJECT=os.getenv("FIREBASE_PROJECT_ID","nintendo-ds-online")
 ORIGIN=os.getenv("APP_ORIGIN","https://ibrahimalbustami22-ops.github.io")
@@ -61,7 +61,7 @@ class Session:
         if self.received!=self.size:raise HTTPException(409,"Game upload is incomplete")
         if not CORE.is_file():raise HTTPException(503,"Native emulator is not installed")
         self.stop_event=CTX.Event();states=[CTX.Array("q",[0,0,0,0,0],lock=True) for _ in range(2)]
-        frames=[CTX.Queue(2) for _ in range(2)];reports=CTX.Queue(100);self.barrier=barrier=CTX.Barrier(2);ports=free_ports()
+        frames=[LatestFrameMailbox(CTX) for _ in range(2)];reports=CTX.Queue(100);self.barrier=barrier=CTX.Barrier(2);ports=free_ports()
         self.video_modes=[CTX.Value('i',0) for _ in range(2)]
         self.room=Room(states,frames,reports,self.stop_event,self.video_modes)
         try:
@@ -242,9 +242,11 @@ def apply_input(s,i,d,token):
     with s.mutex:
         if s.closed or not equal(token,s.keys[i]) or (i==1 and not s.guest):raise HTTPException(403,"Private player key not accepted")
         if not s.room:raise HTTPException(409,"Game not started")
-        if now-s.last_input[i]<.008:return
-        s.last_input[i]=now
-        with s.room.states[i].get_lock():s.room.states[i][:]=[mask,x,y,int(touch),int(now*1000)]
+        with s.room.states[i].get_lock():
+            state=s.room.states[i];values=[mask,x,y,int(touch)]
+            # Never discard a quick release or other changed button state.
+            if now-s.last_input[i]<.008 and list(state[:4])==values:return
+            s.last_input[i]=now;state[:]=values+[int(now*1000)]
 
 @app.post("/api/rooms/{code}/input")
 async def input_state(code:str,req:Request):
@@ -272,8 +274,13 @@ async def stream(ws:WebSocket,code:str):
         epoch=stream_room.select_stream(i,int(want_h264))
         if requested is None:await ws.send_json({"ready":True})
         else:await ws.send_json({"ready":True,"codec":"h264" if want_h264 else "jpeg"})
+        send_lock=asyncio.Lock()
+        async def send_json_safe(msg):
+            async with send_lock:await asyncio.wait_for(ws.send_json(msg),timeout=2)
+        async def send_bytes_safe(data):
+            async with send_lock:await asyncio.wait_for(ws.send_bytes(data),timeout=2)
         async def send_frames():
-            last=-1;last_seq=-1;waiting=True;fast=want_h264
+            last=-1;last_seq=-1;waiting=True;fast=want_h264;last_key_request=0.
             while True:
                 with sess.mutex:
                     if sess.closed or not equal(token,sess.keys[i]) or sess.stop_event.is_set():return
@@ -283,7 +290,7 @@ async def stream(ws:WebSocket,code:str):
                     if mode==1:packets=[p for p in stream_room.h264_packets[i] if p[0]>last_seq]
                     else:version,img=stream_room.versions[i],stream_room.images[i]
                 if fast and mode!=1:
-                    fast=False;await ws.send_json({"codec":"jpeg"})
+                    fast=False;await send_json_safe({"codec":"jpeg"})
                 if mode==1:
                     if packets:
                         if last_seq>=0 and packets[0][0]!=last_seq+1:waiting=True
@@ -291,19 +298,38 @@ async def stream(ws:WebSocket,code:str):
                         if waiting:
                             keys=[k for k,p in enumerate(packets) if p[1]]
                             if keys:packets=packets[keys[-1]:];waiting=False
-                            else:last_seq=packets[-1][0];packets=[]
+                            else:
+                                if time.monotonic()-last_key_request>.2:stream_room.request_keyframe(i,epoch);last_key_request=time.monotonic()
+                                last_seq=packets[-1][0];packets=[]
                         for seq,key,packet in packets:
-                            await asyncio.wait_for(ws.send_bytes(bytes([int(key)])+packet),timeout=2)
+                            await send_bytes_safe(bytes([int(key)])+packet)
                             last_seq=seq
                 elif img and version!=last:
-                    await asyncio.wait_for(ws.send_bytes(img),timeout=2);last=version
+                    await send_bytes_safe(img);last=version
                 await asyncio.sleep(.005 if mode==1 else .012)
         async def receive_inputs():
+            last_ping=0.;last_rate=0.;last_request=0.;window_start=time.monotonic();messages=0
             while True:
                 raw=await ws.receive_text()
                 if len(raw)>512:raise ValueError("Input message too large")
+                now=time.monotonic()
+                if now-window_start>=1:window_start=now;messages=0
+                messages+=1
+                if messages>240:raise ValueError('Input message rate too high')
                 data=json.loads(raw);session,index=player_token(code,token)
-                apply_input(session,index,data,token)
+                kind=data.get('type') if isinstance(data,dict) else None
+                if kind=='ping':
+                    ident=data.get('id')
+                    if type(ident) is int and 0<=ident<=2**53 and now-last_ping>=.2:
+                        last_ping=now;await send_json_safe({'pong':ident})
+                elif kind=='keyframe':
+                    if now-last_request>=.2:last_request=now;stream_room.request_keyframe(i,epoch)
+                elif kind=='rate':
+                    fps=data.get('fps')
+                    if type(fps) is int and fps in (30,60) and now-last_rate>=.5:
+                        last_rate=now;rate=stream_room.capture_rate(i,fps,epoch)
+                        if rate:await send_json_safe({'rate':rate})
+                else:apply_input(session,index,data,token)
         tasks=[asyncio.create_task(send_frames()),asyncio.create_task(receive_inputs())]
         done,_=await asyncio.wait(tasks,return_when=asyncio.FIRST_COMPLETED)
         for task in done:task.result()

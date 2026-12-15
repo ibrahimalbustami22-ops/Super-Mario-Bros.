@@ -13,13 +13,19 @@ def fake_start(self):
     if self.received!=self.size:raise server.HTTPException(409,"Game upload incomplete")
     self.stop_event=server.CTX.Event()
     self.video_modes=[server.CTX.Value('i',0) for _ in range(2)]
-    self.room=server.Room([server.CTX.Array("q",[0]*5),server.CTX.Array("q",[0]*5)],[server.CTX.Queue(2),server.CTX.Queue(2)],server.CTX.Queue(),self.stop_event,self.video_modes)
+    self.room=server.Room([server.CTX.Array("q",[0]*5),server.CTX.Array("q",[0]*5)],[server.LatestFrameMailbox(server.CTX),server.LatestFrameMailbox(server.CTX)],server.CTX.Queue(),self.stop_event,self.video_modes)
     with self.room.cv:
         self.room.images=[b"one",b"two"];self.room.versions=[1,1];self.room.stats=[{"fps":60},{"fps":60}]
 
 def hdr(k):return {"Authorization":"Bearer "+k}
 
+def mailbox_writer(mailbox):
+    for i in range(3):mailbox.put((bytes([i])*16,2,2,8,1))
+
 def main():
+    mailbox=server.LatestFrameMailbox(server.CTX,1024);p=server.CTX.Process(target=mailbox_writer,args=(mailbox,));p.start();p.join(5)
+    assert p.exitcode==0
+    assert mailbox.get(timeout=1)==(bytes([2])*16,2,2,8,1)
     with tempfile.TemporaryDirectory() as d:
         core=Path(d)/"fake.so";core.touch()
         with patch.object(server,"CORE",core),patch.object(server,"MAX_ROOMS",1),patch.object(server,"firebase_uid",fake_uid),patch.object(server.Session,"start",fake_start),TestClient(server.app) as c:
@@ -74,8 +80,20 @@ def main():
                 packet=ws.receive_bytes()
                 assert packet[0]==1
                 assert len(decoder.decode(av.Packet(packet[1:])))==1
+                ws.send_json({'type':'ping','id':1234});assert ws.receive_json()=={'pong':1234}
+                ws.send_json({'type':'rate','fps':30});assert ws.receive_json()=={'rate':30}
+                assert sess.video_modes[0].value==2
                 sess.room.frames[0].put(raw,timeout=1)
                 packet=ws.receive_bytes()
+                assert len(decoder.decode(av.Packet(packet[1:])))==1
+                ws.send_json({'type':'keyframe'})
+                for _ in range(50):
+                    with sess.room.cv:requested=sess.room.force_key[0]
+                    if requested:break
+                    time.sleep(.01)
+                assert requested
+                sess.room.frames[0].put(raw,timeout=1)
+                packet=ws.receive_bytes();assert packet[0]==1
                 assert len(decoder.decode(av.Packet(packet[1:])))==1
             # Server returns to JPEG on disconnect rather than encoding unused H.264.
             for _ in range(100):
@@ -95,6 +113,10 @@ def main():
                 r=c.post(base+"/input",headers=headers,json={"mask":mask,"x":0,"y":0,"touch":False})
                 assert r.status_code==204,r.text
             assert sess.room.states[0][0]==256 and sess.room.states[1][0]==1
+            # A changed release immediately after a press must not be throttled.
+            sess.last_input[0]=time.monotonic()
+            server.apply_input(sess,0,{'mask':0,'x':0,'y':0,'touch':False},info['key'])
+            assert sess.room.states[0][0]==0
             assert c.get(base+"/status",headers=guest).json()["player"]==2
             assert c.delete(base,headers=guest).status_code==204
             assert folder.exists() and not c.get(base+"/status",headers=host).json()["guest"]
@@ -112,5 +134,5 @@ def main():
             assert c.delete(base,headers=host).status_code==204
             assert not folder.exists() and not server.rooms
             assert c.get(base+"/status",headers=host).status_code==404
-    print("PASS: H.264 and JPEG stream, real codec decode, authenticated room, guest reconnect, controls and cleanup.")
+    print("PASS: shared-memory mailbox, H.264/JPEG stream, real codec decode, target FPS, RTT ping, keyframe recovery, immediate input release, auth and cleanup.")
 if __name__=="__main__":main()

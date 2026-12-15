@@ -13,6 +13,7 @@ let user,library,games=[],file=null,role=null,key='',code='',busy=false,version=
 let selection=0;const canvas=$('screen'),ctx=canvas.getContext('2d',{alpha:false});ctx.imageSmoothingEnabled=false;
 let keyboard=0,pad=0,pointers=new Map(),touchId=null,x=0,y=0,touch=false;
 let streamSocket=null,streamDecoder=null,streamReady=false,streamMode='connecting',streamFrames=0,streamSample=0;
+let pendingDisplay=null,displayRAF=0,streamTarget=60,pendingRate=0,rateSentAt=0,streamStarted=0,pingMs=null,videoAverage=null,slowSamples=0,goodSamples=0,retried60=false,lastKeyRequest=0;
 function update(){
   $('host').disabled=!user||!cloudReady||!file||busy||!!role;$('join').disabled=!user||!cloudReady||busy||!!role;
   $('game').disabled=busy||!!role;$('file').disabled=busy||!!role;$('joinCode').disabled=busy||!!role;
@@ -85,8 +86,9 @@ async function end(message='Left room.'){
 }
 $('host').onclick=host;$('join').onclick=join;$('leave').onclick=()=>end();
 $('copy').onclick=async()=>{try{await navigator.clipboard.writeText($('roomLink').value);status('Invite copied.');}catch{$('roomLink').select();status('Copy the selected invite.');}};
+function clearDisplay(){if(displayRAF)cancelAnimationFrame(displayRAF);displayRAF=0;if(pendingDisplay){try{pendingDisplay.close();}catch{}pendingDisplay=null;}}
 function closeStream(){
-  const old=streamSocket,decoder=streamDecoder;streamSocket=null;streamDecoder=null;streamReady=false;
+  const old=streamSocket,decoder=streamDecoder;streamSocket=null;streamDecoder=null;streamReady=false;clearDisplay();
   if(decoder){try{decoder.close();}catch{}}
   if(old){try{old.close();}catch{}}
 }
@@ -100,8 +102,33 @@ async function renderFrame(blob,t){
     try{const img=new Image();img.src=url;await img.decode();if(t===version){ctx.drawImage(img,0,0,256,384);lastFrame=Date.now();streamFrames++;}}finally{URL.revokeObjectURL(url);}
   }
 }
+function streamControl(message){
+  if(!streamReady||!streamSocket||streamSocket.readyState!==WebSocket.OPEN||streamSocket.bufferedAmount>=4096)return false;
+  try{streamSocket.send(JSON.stringify(message));return true;}catch{return false;}
+}
+function targetRate(rate){
+  if(!streamMode.startsWith('H.264')||rate===streamTarget)return;
+  if(pendingRate===rate&&Date.now()-rateSentAt<1500)return;
+  if(streamControl({type:'rate',fps:rate})){pendingRate=rate;rateSentAt=Date.now();}
+}
+function askKeyframe(){if(Date.now()-lastKeyRequest>=250&&streamControl({type:'keyframe'}))lastKeyRequest=Date.now();}
+function adaptiveRate(displayFps,emulatorFps,peerFps){
+  if(!streamMode.startsWith('H.264')||Date.now()-streamStarted<4000)return;
+  const selected=$('videoSpeed').value;
+  if(selected==='60'||selected==='30'){targetRate(Number(selected));return;}
+  const speed=Math.min(Number(emulatorFps),Number(peerFps));if(!Number.isFinite(speed))return;
+  videoAverage=videoAverage===null?displayFps:.35*displayFps+.65*videoAverage;
+  if(streamTarget===60){
+    slowSamples=(speed<53||videoAverage<39)?slowSamples+1:0;goodSamples=0;
+    if(slowSamples>=3)targetRate(30);
+  }else{
+    slowSamples=0;goodSamples=(speed>=57&&videoAverage>=26&&(pingMs===null||pingMs<130))?goodSamples+1:0;
+    if(goodSamples>=12&&!retried60){retried60=true;targetRate(60);}
+  }
+}
+$('videoSpeed').onchange=()=>{slowSamples=goodSamples=0;videoAverage=null;retried60=false;const v=$('videoSpeed').value;if(v!=='auto')targetRate(Number(v));else targetRate(60);};
 async function openStream(t,preferH264=true){
-  streamMode='connecting';streamReady=false;
+  streamMode='connecting';streamReady=false;streamTarget=60;pendingRate=0;streamStarted=Date.now();pingMs=null;videoAverage=null;slowSamples=goodSamples=0;retried60=false;
   let ws,decodeBusy=false,timer=null,fellBack=false,config=null,codecMode='jpeg',waitingKey=true,lastTimestamp=0,firstDecoded=false;
   if(preferH264&&typeof VideoDecoder==='function'&&typeof EncodedVideoChunk==='function'){
     const candidate={codec:'avc1.42C01F',codedWidth:256,codedHeight:384,optimizeForLatency:true,hardwareAcceleration:'prefer-hardware'};
@@ -121,8 +148,13 @@ async function openStream(t,preferH264=true){
     if(!config)throw Error('H.264 unavailable');
     const decoder=new VideoDecoder({
       output:frame=>{
-        try{if(t===version&&streamSocket===ws){ctx.drawImage(frame,0,0,256,384);lastFrame=Date.now();streamFrames++;firstDecoded=true;}}
-        finally{frame.close();}
+        if(t!==version||streamSocket!==ws){frame.close();return;}
+        firstDecoded=true;
+        if(pendingDisplay)pendingDisplay.close();pendingDisplay=frame;
+        if(!displayRAF)displayRAF=requestAnimationFrame(()=>{
+          displayRAF=0;const latest=pendingDisplay;pendingDisplay=null;if(!latest)return;
+          try{if(t===version&&streamSocket===ws){ctx.drawImage(latest,0,0,256,384);lastFrame=Date.now();streamFrames++;}}finally{latest.close();}
+        });
       },
       error:()=>jpegFallback()
     });
@@ -138,15 +170,18 @@ async function openStream(t,preferH264=true){
       if(t!==version||streamSocket!==ws)return;
       if(typeof event.data==='string'){
         let msg;try{msg=JSON.parse(event.data);}catch{return;}
+        if(typeof msg.pong==='number'){const ms=Math.max(0,Math.round(performance.now()-msg.pong));pingMs=pingMs===null?ms:Math.round(.4*ms+.6*pingMs);return;}
+        if(msg.rate===30||msg.rate===60){streamTarget=msg.rate;pendingRate=0;videoAverage=null;slowSamples=goodSamples=0;return;}
         if(msg.ready||msg.codec){
           try{
             if(msg.codec==='h264'){
               codecMode='h264';startDecoder();streamMode='H.264 / WebSocket';
             }else{
-              const old=streamDecoder;streamDecoder=null;if(old){try{old.close();}catch{}}
+              const old=streamDecoder;streamDecoder=null;clearDisplay();if(old){try{old.close();}catch{}}
               codecMode='jpeg';streamMode='JPEG / WebSocket';
             }
-            clearTimeout(timer);streamReady=true;sendInput(true);
+            clearTimeout(timer);streamReady=true;streamStarted=Date.now();sendInput(true);
+            if(codecMode==='h264'&&$('videoSpeed').value==='30')targetRate(30);
           }catch{jpegFallback();}
         }
         return;
@@ -157,7 +192,7 @@ async function openStream(t,preferH264=true){
         try{
           const packet=new Uint8Array(event.data);if(packet.length<2)return;
           const keyframe=packet[0]===1;
-          if(decoder.decodeQueueSize>=6){decoder.reset();decoder.configure(config);waitingKey=true;}
+          if(decoder.decodeQueueSize>=6){decoder.reset();decoder.configure(config);waitingKey=true;clearDisplay();askKeyframe();}
           if(waitingKey&&!keyframe)return;
           waitingKey=false;lastTimestamp=Math.max(lastTimestamp+1,Math.round(performance.now()*1000));
           decoder.decode(new EncodedVideoChunk({type:keyframe?'key':'delta',timestamp:lastTimestamp,duration:16667,data:packet.subarray(1)}));
@@ -184,7 +219,9 @@ async function poll(t){
     const ready=s.event==='stats'||s.event==='linked';
     status(ready?(d.guest?'Player '+d.player+' · Both players connected. Open local multiplayer in the game.':'Player 1 · Waiting for Player 2. Share the private invite.'):'Starting cloud emulator…');
     const elapsed=(Date.now()-streamSample)/1000,displayFps=elapsed>0?Math.round(streamFrames/elapsed):0;streamFrames=0;streamSample=Date.now();
-    $('stats').textContent='Your console: '+(s.fps??'—')+' FPS · Other console: '+(p.fps??'—')+' FPS · Video: '+displayFps+' FPS ('+streamMode+')\nDS packets sent / received: '+(s.sent??0)+' / '+(s.received??0)+(lastFrame&&Date.now()-lastFrame>1500?'\nVideo delayed — check internet connection.':'');
+    if(streamReady)streamControl({type:'ping',id:Math.round(performance.now())});
+    if(s.event==='stats'&&p.event==='stats')adaptiveRate(displayFps,s.fps,p.fps);
+    $('stats').textContent='Your console: '+(s.fps??'—')+' FPS · Other console: '+(p.fps??'—')+' FPS · Video: '+displayFps+' FPS ('+streamMode+(streamMode.startsWith('H.264')?', target '+streamTarget:'')+')'+(pingMs!==null?' · Ping: '+pingMs+' ms':'')+'\nDS packets sent / received: '+(s.sent??0)+' / '+(s.received??0)+(lastFrame&&Date.now()-lastFrame>1500?'\nVideo delayed — check internet connection.':'');
   }catch(e){if(t!==version)return;if(e.status===404||e.status===403){end('Room expired or cloud restarted.');return;}status('Cloud connection interrupted. Retrying…');}
   if(t===version)setTimeout(()=>poll(t),1000);
 }

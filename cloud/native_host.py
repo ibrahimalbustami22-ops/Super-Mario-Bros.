@@ -189,7 +189,7 @@ class Core:
     def refresh_input(self):
         # Read once per emulated frame, not once per button queried by the core.
         with self.state.get_lock():mask,x,y,t,stamp=self.state[:]
-        if time.monotonic()*1000-stamp>700:mask=0;t=0
+        if time.monotonic()*1000-stamp>350:mask=0;t=0
         self.cached_input=(mask,x,y,t)
     def input(self,port,device,index,id):
         if port!=0:return 0
@@ -208,7 +208,9 @@ class Core:
         if not data or not w or not h or w>1024 or h>1024:return
         now=time.monotonic()
         # H.264 mode captures every DS frame (up to ~60 FPS); legacy JPEG remains ~30 FPS.
-        fast=self.video_mode is not None and self.video_mode.value==1
+        mode=self.video_mode.value if self.video_mode is not None else 0
+        if mode<0:return # No viewer: skip raw frame copy and encoding.
+        fast=mode==1
         if now-self.last_frame<(1/120 if fast else 1/32):return
         self.last_frame=now
         try:
@@ -333,9 +335,11 @@ class H264Encoder:
         return [(bool(p.is_keyframe),bytes(p)) for p in self.codec.encode(f)]
 
 class Room:
-    def __init__(self,states,frames,reports,stop,video_modes=None):
+    def __init__(self,states,frames,reports,stop,video_modes=None,idle_video=False):
         self.states=states;self.frames=frames;self.reports=reports;self.stop=stop;self.keys=[secrets.token_urlsafe(24) for _ in states];self.images=[None,None];self.stats=[{},{}];self.versions=[0,0];self.cv=threading.Condition()
-        self.video_modes=video_modes;self.modes=[0,0];self.stream_epoch=[0,0]
+        self.video_modes=video_modes;self.idle_video=idle_video;self.modes=[-1,-1] if idle_video else [0,0];self.stream_epoch=[0,0]
+        if self.video_modes is not None:
+            for value,mode in zip(self.video_modes,self.modes):value.value=mode
         self.h264_packets=[deque(maxlen=12),deque(maxlen=12)];self.h264_seq=[0,0];self.force_key=[False,False]
         for i in range(2):threading.Thread(target=self.encode_loop,args=(i,),daemon=True).start()
         threading.Thread(target=self.report_loop,daemon=True).start()
@@ -343,10 +347,13 @@ class Room:
         # The epoch ensures an older socket cannot reset a newer connection.
         with self.cv:
             if expected is not None and self.stream_epoch[i]!=expected:return None
-            self.stream_epoch[i]+=1;mode=int(bool(mode and self.video_modes is not None));self.modes[i]=mode
+            self.stream_epoch[i]+=1;mode=-1 if mode<0 and self.idle_video else int(bool(mode>0 and self.video_modes is not None));self.modes[i]=mode
             if self.video_modes is not None:self.video_modes[i].value=mode
-            self.h264_packets[i].clear();self.force_key[i]=bool(mode);self.images[i]=None;self.cv.notify_all()
+            self.h264_packets[i].clear();self.force_key[i]=mode==1;self.images[i]=None;self.cv.notify_all()
             return self.stream_epoch[i]
+    def ensure_jpeg(self,i):
+        with self.cv:
+            if self.modes[i]<0:self.select_stream(i,0)
     def capture_rate(self,i,fps,epoch):
         with self.cv:
             if self.stream_epoch[i]!=epoch or self.modes[i]!=1:return None
@@ -363,6 +370,8 @@ class Room:
             except (ValueError,OSError,EOFError):return
             with self.cv:
                 mode,epoch=self.modes[i],self.stream_epoch[i];force=self.force_key[i];self.force_key[i]=False
+            if mode<0:
+                encoder=None;continue
             try:
                 if mode==1:
                     if encoder is None or encoder_epoch!=epoch:encoder=H264Encoder();encoder_epoch=epoch

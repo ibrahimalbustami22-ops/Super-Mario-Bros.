@@ -13,7 +13,9 @@ def fake_start(self):
     if self.received!=self.size:raise server.HTTPException(409,"Game upload incomplete")
     self.stop_event=server.CTX.Event()
     self.video_modes=[server.CTX.Value('i',0) for _ in range(2)]
-    self.room=server.Room([server.CTX.Array("q",[0]*5),server.CTX.Array("q",[0]*5)],[server.LatestFrameMailbox(server.CTX),server.LatestFrameMailbox(server.CTX)],server.CTX.Queue(),self.stop_event,self.video_modes)
+    self.room=server.Room([server.CTX.Array("q",[0]*5),server.CTX.Array("q",[0]*5)],[server.LatestFrameMailbox(server.CTX),server.LatestFrameMailbox(server.CTX)],server.CTX.Queue(),self.stop_event,self.video_modes,idle_video=True)
+    # Fake initial images are supplied only after selecting JPEG for tests.
+    self.room.ensure_jpeg(0);self.room.ensure_jpeg(1)
     with self.room.cv:
         self.room.images=[b"one",b"two"];self.room.versions=[1,1];self.room.stats=[{"fps":60},{"fps":60}]
 
@@ -70,7 +72,7 @@ def main():
                 assert ws.receive_bytes()==b"two"
             # Real encoder, synthetic color frame. Check Annex B keyframe and delta transport.
             import av
-            raw=(bytes([0,0,255,0])*256*384,256,384,1024,1)
+            raw=(bytes([0,0,255,0])*256*192+bytes([255,0,0,0])*256*192,256,384,1024,1)
             decoder=av.CodecContext.create('h264','r')
             with c.websocket_connect(base+"/stream",headers={"origin":server.ORIGIN}) as ws:
                 ws.send_json({"key":info["key"],"codec":"h264"})
@@ -79,7 +81,8 @@ def main():
                 sess.room.frames[0].put(raw,timeout=1)
                 packet=ws.receive_bytes()
                 assert packet[0]==1
-                assert len(decoder.decode(av.Packet(packet[1:])))==1
+                decoded=decoder.decode(av.Packet(packet[1:]));assert len(decoded)==1
+                image=decoded[0].to_image();assert image.getpixel((100,100))[0]>200 and image.getpixel((100,280))[2]>200
                 ws.send_json({'type':'ping','id':1234});assert ws.receive_json()=={'pong':1234}
                 ws.send_json({'type':'rate','fps':30});assert ws.receive_json()=={'rate':30}
                 assert sess.video_modes[0].value==2
@@ -95,11 +98,24 @@ def main():
                 sess.room.frames[0].put(raw,timeout=1)
                 packet=ws.receive_bytes();assert packet[0]==1
                 assert len(decoder.decode(av.Packet(packet[1:])))==1
-            # Server returns to JPEG on disconnect rather than encoding unused H.264.
+            # Disconnected video is completely idle, not JPEG encoding.
             for _ in range(100):
-                if sess.video_modes[0].value==0:break
+                if sess.video_modes[0].value==-1:break
                 time.sleep(.01)
-            assert sess.video_modes[0].value==0
+            assert sess.video_modes[0].value==-1
+            before=sess.room.versions[0];sess.room.frames[0].put(raw,timeout=1);time.sleep(.1)
+            assert sess.room.versions[0]==before and sess.room.images[0] is None
+            # New browser negotiates bounded in-flight video and acknowledges frame receipt.
+            decoder=av.CodecContext.create('h264','r')
+            with c.websocket_connect(base+'/stream',headers={'origin':server.ORIGIN}) as ws:
+                ws.send_json({'key':info['key'],'codec':'h264','flow':1})
+                assert ws.receive_json()=={'ready':True,'codec':'h264','flow':1}
+                for j in range(12):
+                    sess.room.frames[0].put(raw,timeout=1)
+                    packet=ws.receive_bytes();seq=int.from_bytes(packet[1:5],'big')
+                    assert len(decoder.decode(av.Packet(packet[5:])))==1
+                    ws.send_json({'type':'video_ack','seq':seq})
+                ws.send_json({'type':'ping','id':100});assert ws.receive_json()=={'pong':100}
             with c.websocket_connect(base+"/stream",headers={"origin":server.ORIGIN}) as ws:
                 ws.send_json({"key":"wrong"})
                 assert ws.receive()["type"]=="websocket.close"
@@ -135,6 +151,20 @@ def main():
                 assert sess.room.states[0][0]==256
                 ctrl.send_json({**release,"seq":13});assert ctrl.receive_json()=={"ack":13}
                 assert sess.room.states[0][0]==0 and sess.room.states[1][0]==2
+            # Disconnect while holding a button: the controller lease immediately clears it.
+            with c.websocket_connect(base+'/controls',headers={'origin':server.ORIGIN}) as ctrl:
+                ctrl.send_json({'key':info['key']});assert ctrl.receive_json()=={'ready':True}
+                ctrl.send_json({'mask':256,'x':0,'y':0,'touch':False,'seq':14});assert ctrl.receive_json()=={'ack':14}
+                assert sess.room.states[0][0]==256
+            for _ in range(50):
+                if sess.room.states[0][0]==0:break
+                time.sleep(.01)
+            assert sess.room.states[0][0]==0
+            # The native per-frame watchdog also clears stale inputs when no network events arrive.
+            from native_host import Core
+            probe=Core.__new__(Core);probe.state=sess.room.states[0]
+            with probe.state.get_lock():probe.state[:]=[256,0,0,1,int(time.monotonic()*1000)-400]
+            probe.refresh_input();assert probe.cached_input[0]==0 and probe.cached_input[3]==0
             with c.websocket_connect(base+"/controls",headers={"origin":server.ORIGIN}) as ctrl:
                 ctrl.send_json({"key":"wrong"});assert ctrl.receive()["type"]=="websocket.close"
             try:
@@ -144,7 +174,7 @@ def main():
             assert c.delete(base,headers=guest).status_code==204
             assert folder.exists() and not c.get(base+"/status",headers=host).json()["guest"]
             assert c.get(base+"/status",headers=guest).status_code==403
-            assert sess.room.states[1][0]==0
+            assert sess.room.states[1][0]==0 and sess.video_modes[1].value==-1
             next_guest=c.post(base+"/join",headers=hdr("firebase-player3"),json={"invite":info["invite"]})
             assert next_guest.status_code==200,next_guest.text
             guest2=hdr(next_guest.json()["key"])
@@ -158,5 +188,5 @@ def main():
             assert c.delete(base,headers=host).status_code==204
             assert not folder.exists() and not server.rooms
             assert c.get(base+"/status",headers=host).status_code==404
-    print("PASS: shared-memory mailbox, H.264/JPEG stream, real codec decode, target FPS, RTT ping, keyframe recovery, immediate input release, independent controller sockets, input ordering, auth and cleanup.")
+    print("PASS: shared-memory mailbox, H.264/JPEG stream, real codec decode, target FPS, RTT ping, keyframe recovery, immediate input release, independent controller sockets, input ordering, idle video, video credits, release watchdog, distinct screen colors, auth and cleanup.")
 if __name__=="__main__":main()

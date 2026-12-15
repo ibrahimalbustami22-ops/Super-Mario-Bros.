@@ -1,2 +1,1 @@
-// Set to the HTTPS Cloud Run service URL after deploying the Dockerfile. No API secret needed.
-export const CLOUD_URL = '';
+export const CLOUD_URL = 'https://super-mario-bros-production.up.railway.app';

@@ -60,7 +60,7 @@ class Session:
         if self.received!=self.size:raise HTTPException(409,"Game upload is incomplete")
         if not CORE.is_file():raise HTTPException(503,"Native emulator is not installed")
         self.stop_event=CTX.Event();states=[CTX.Array("q",[0,0,0,0,0],lock=True) for _ in range(2)]
-        frames=[CTX.Queue(2) for _ in range(2)];reports=CTX.Queue(100);barrier=CTX.Barrier(2);ports=free_ports()
+        frames=[CTX.Queue(2) for _ in range(2)];reports=CTX.Queue(100);self.barrier=barrier=CTX.Barrier(2);ports=free_ports()
         self.room=Room(states,frames,reports,self.stop_event)
         try:
             for i in range(2):

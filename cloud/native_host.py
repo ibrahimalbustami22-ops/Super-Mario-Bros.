@@ -1,0 +1,382 @@
+#!/usr/bin/env python3
+"""DS Library local multiplayer host. Independent libretro cores, loopback packet link.
+No ROMs or emulator binaries are bundled. Experimental native frontend; not certified for any game.
+"""
+import argparse, ctypes as C, hashlib, io, json, multiprocessing as mp, os, platform, queue, secrets, socket, sys, time, urllib.request, zipfile, threading, signal
+from pathlib import Path
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+from urllib.parse import urlsplit, parse_qs
+
+ROOT=Path(__file__).resolve().parent
+BASE='https://buildbot.libretro.com/nightly/'
+MAX_FRAME=1024*1024
+# libretro public ABI (libretro-common/include/libretro.h)
+ENV=C.CFUNCTYPE(C.c_bool,C.c_uint,C.c_void_p)
+VIDEO=C.CFUNCTYPE(None,C.c_void_p,C.c_uint,C.c_uint,C.c_size_t)
+AUDIO=C.CFUNCTYPE(None,C.c_int16,C.c_int16)
+BATCH=C.CFUNCTYPE(C.c_size_t,C.c_void_p,C.c_size_t)
+POLL=C.CFUNCTYPE(None)
+INPUT=C.CFUNCTYPE(C.c_int16,C.c_uint,C.c_uint,C.c_uint,C.c_uint)
+SEND=C.CFUNCTYPE(None,C.c_int,C.c_void_p,C.c_size_t,C.c_uint16)
+START=C.CFUNCTYPE(None,C.c_uint16,SEND,POLL)
+RECV=C.CFUNCTYPE(None,C.c_void_p,C.c_size_t,C.c_uint16)
+CONNECTED=C.CFUNCTYPE(C.c_bool,C.c_uint16)
+DISCONNECTED=C.CFUNCTYPE(None,C.c_uint16)
+class Net(C.Structure):
+    _fields_=[('start',START),('receive',RECV),('stop',POLL),('poll',POLL),('connected',CONNECTED),('disconnected',DISCONNECTED),('protocol_version',C.c_char_p)]
+class Variable(C.Structure):
+    _fields_=[('key',C.c_char_p),('value',C.c_char_p)]
+class Value(C.Structure):
+    _fields_=[('value',C.c_char_p),('label',C.c_char_p)]
+class Option(C.Structure):
+    _fields_=[('key',C.c_char_p),('desc',C.c_char_p),('desc_categorized',C.c_char_p),('info',C.c_char_p),('info_categorized',C.c_char_p),('category_key',C.c_char_p),('values',Value*128),('default_value',C.c_char_p)]
+class Options(C.Structure):
+    _fields_=[('categories',C.c_void_p),('definitions',C.POINTER(Option))]
+class OptionsIntl(C.Structure):
+    _fields_=[('us',C.POINTER(Options)),('local',C.POINTER(Options))]
+class Game(C.Structure):
+    _fields_=[('path',C.c_char_p),('data',C.c_void_p),('size',C.c_size_t),('meta',C.c_char_p)]
+class System(C.Structure):
+    _fields_=[('library_name',C.c_char_p),('library_version',C.c_char_p),('valid_extensions',C.c_char_p),('need_fullpath',C.c_bool),('block_extract',C.c_bool)]
+class Geometry(C.Structure):
+    _fields_=[('base_width',C.c_uint),('base_height',C.c_uint),('max_width',C.c_uint),('max_height',C.c_uint),('aspect_ratio',C.c_float)]
+class Timing(C.Structure):
+    _fields_=[('fps',C.c_double),('sample_rate',C.c_double)]
+class AV(C.Structure):
+    _fields_=[('geometry',Geometry),('timing',Timing)]
+class FrameTime(C.Structure):
+    _fields_=[('callback',C.CFUNCTYPE(None,C.c_int64)),('reference',C.c_int64)]
+class Log(C.Structure):
+    _fields_=[('log',C.c_void_p)]
+
+def set_value(ptr,ctype,value):
+    C.cast(ptr,C.POINTER(ctype))[0]=value
+
+def download_core():
+    system=platform.system(); machine=platform.machine().lower()
+    arch='arm64' if machine in ('arm64','aarch64') else 'x86_64' if machine in ('amd64','x86_64') else None
+    if not arch: raise RuntimeError('Unsupported computer architecture: '+machine)
+    if system=='Darwin': sub=f'apple/osx/{arch}/latest'; ext='dylib'
+    elif system=='Windows' and arch=='x86_64': sub='windows/x86_64/latest'; ext='dll'
+    elif system=='Linux': sub=f'linux/{"aarch64" if arch=="arm64" else arch}/latest'; ext='so'
+    else: raise RuntimeError('No automatic core download for this OS. Use --core with a compatible native melonDS DS core.')
+    name='melondsds_libretro.'+ext; out=ROOT/'core'/name
+    if out.exists(): return out
+    url=f'{BASE}{sub}/{name}.zip'
+    print('Downloading native melonDS DS from the official Libretro buildbot:',url,flush=True)
+    out.parent.mkdir(exist_ok=True)
+    with urllib.request.urlopen(url,timeout=60) as r: data=r.read(32*1024*1024+1)
+    if len(data)>32*1024*1024: raise RuntimeError('Unexpected core download size')
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        entries=[i for i in z.infolist() if Path(i.filename).name==name and not i.is_dir()]
+        if len(entries)!=1 or entries[0].file_size>128*1024*1024: raise RuntimeError('Unexpected core archive')
+        content=z.read(entries[0]); temp=out.with_suffix('.tmp');temp.write_bytes(content);temp.replace(out)
+    print('Core saved:',out,'SHA256:',hashlib.sha256(content).hexdigest(),flush=True)
+    return out
+
+class Core:
+    def __init__(self,core,rom,pid,net_port,peer_port,state,frame_q,report_q,session_dir):
+        self.pid=pid; self.state=state; self.frame_q=frame_q; self.report_q=report_q; self.net=None;self.frame_time=None; self.pixel=0;self.last_frame=0.;self.frame_count=0;self.tx=0;self.rx=0;self.drop=0;self.active=False;self.fatal='';self.last_report=0.;self.options={};self.refs=[];self.running=True;self.loaded=False;self.ready=False
+        self.dir=Path(session_dir)/f'player-{pid+1}';self.dir.mkdir(parents=True,exist_ok=True);self.system_dir=Path(session_dir)/'system';self.system_dir.mkdir(exist_ok=True)
+        self.strings={9:os.fsencode(self.system_dir),30:os.fsencode(self.dir),31:os.fsencode(self.dir),38:f'DS-Library-P{pid+1}'.encode()}
+        self.overrides={b'melonds_mac_address_mode':b'from-username',b'melonds_render_mode':b'software',b'melonds_network_mode':b'disabled',b'melonds_screen_layout1':b'top-bottom',b'melonds_number_of_screen_layouts':b'1',b'melonds_screen_gap':b'0',b'melonds_touch_mode':b'touch',b'melonds_show_cursor':b'disabled'}
+        self.sock=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);self.sock.setsockopt(socket.SOL_SOCKET,socket.SO_RCVBUF,512*1024);self.sock.bind(('127.0.0.1',net_port));self.sock.setblocking(False);self.peer=('127.0.0.1',peer_port)
+        self.lib=C.CDLL(str(core));self.configure_abi();self.attach_callbacks()
+        self.rom=Path(rom);self.rom_path=os.fsencode(self.rom);self.lib.retro_init();self.inited=True
+        sysinfo=System();self.lib.retro_get_system_info(C.byref(sysinfo));self.info=sysinfo
+        if not self.net or not self.net.start or not self.net.receive: raise RuntimeError('This native core does not expose libretro netpacket support. Use a newer melonDS DS build.')
+        self.game_data=None
+        if not sysinfo.need_fullpath: self.game_data=C.create_string_buffer(self.rom.read_bytes());data=C.addressof(self.game_data);size=self.rom.stat().st_size
+        else: data=None;size=0
+        self.game=Game(self.rom_path,data,size,None)
+        self.lib.retro_set_controller_port_device(0,1)
+        if not self.lib.retro_load_game(C.byref(self.game)): raise RuntimeError('Native core could not load this game. Check core version and ROM.')
+        self.loaded=True
+        av=AV();self.lib.retro_get_system_av_info(C.byref(av));self.fps=av.timing.fps if 20<=av.timing.fps<=120 else 59.8261
+        self.savefile=self.dir/'battery.srm';self.load_battery()
+        self.report('ready',core=(sysinfo.library_name or b'').decode(errors='replace'),version=(sysinfo.library_version or b'').decode(errors='replace'),fps=self.fps)
+    def configure_abi(self):
+        l=self.lib
+        signatures={'retro_set_environment':(None,[ENV]),'retro_set_video_refresh':(None,[VIDEO]),'retro_set_audio_sample':(None,[AUDIO]),'retro_set_audio_sample_batch':(None,[BATCH]),'retro_set_input_poll':(None,[POLL]),'retro_set_input_state':(None,[INPUT]),'retro_init':(None,[]),'retro_deinit':(None,[]),'retro_run':(None,[]),'retro_load_game':(C.c_bool,[C.POINTER(Game)]),'retro_unload_game':(None,[]),'retro_get_system_info':(None,[C.POINTER(System)]),'retro_get_system_av_info':(None,[C.POINTER(AV)]),'retro_set_controller_port_device':(None,[C.c_uint,C.c_uint]),'retro_get_memory_data':(C.c_void_p,[C.c_uint]),'retro_get_memory_size':(C.c_size_t,[C.c_uint])}
+        for key,(ret,args) in signatures.items(): f=getattr(l,key);f.restype=ret;f.argtypes=args
+    def attach_callbacks(self):
+        self.env_cb=ENV(self.environment);self.video_cb=VIDEO(self.video);self.audio_cb=AUDIO(lambda l,r:None);self.batch_cb=BATCH(lambda p,n:n);self.poll_cb=POLL(lambda:None);self.input_cb=INPUT(self.input);self.send_cb=SEND(self.send);self.receive_cb=POLL(self.receive)
+        l=self.lib;l.retro_set_environment(self.env_cb);l.retro_set_video_refresh(self.video_cb);l.retro_set_audio_sample(self.audio_cb);l.retro_set_audio_sample_batch(self.batch_cb);l.retro_set_input_poll(self.poll_cb);l.retro_set_input_state(self.input_cb)
+    def register(self,opts):
+        if not opts: return
+        for i in range(4096):
+            o=opts[i]
+            if not o.key:break
+            allowed=[v.value for v in o.values if v.value]; val=self.overrides.get(o.key,o.default_value or (allowed[0] if allowed else b''))
+            self.options[o.key]=val if val in allowed or not allowed else (o.default_value or allowed[0])
+    def environment(self,cmd,ptr):
+        try:
+            # Strip experimental bit; the supported commands below have unique numbers.
+            cmd=cmd & 0xFFFF
+            if cmd in self.strings and ptr: set_value(ptr,C.c_char_p,self.strings[cmd]);return True
+            if cmd==78 and ptr:self.net=Net.from_buffer_copy(C.string_at(ptr,C.sizeof(Net)));return True
+            if cmd==52 and ptr:set_value(ptr,C.c_uint,2);return True
+            if cmd==67 and ptr:self.register(C.cast(ptr,C.POINTER(Options)).contents.definitions);return True
+            if cmd==68 and ptr:
+                o=C.cast(ptr,C.POINTER(OptionsIntl)).contents
+                if o.us:self.register(o.us.contents.definitions)
+                return True
+            if cmd==16 and ptr:
+                arr=C.cast(ptr,C.POINTER(Variable))
+                for i in range(4096):
+                    v=arr[i]
+                    if not v.key:break
+                    opts=(v.value or b'').partition(b';')[2].strip().split(b'|');chosen=self.overrides.get(v.key,opts[0]);self.options[v.key]=chosen if chosen in opts else opts[0]
+                return True
+            if cmd==15 and ptr:
+                var=C.cast(ptr,C.POINTER(Variable)).contents;val=self.options.get(var.key,self.overrides.get(var.key));var.value=val;return val is not None
+            if cmd==17 and ptr:set_value(ptr,C.c_bool,False);return True
+            if cmd==10 and ptr:
+                fmt=C.cast(ptr,C.POINTER(C.c_int)).contents.value
+                if fmt not in (0,1,2):return False
+                self.pixel=fmt;return True
+            if cmd in (3,):set_value(ptr,C.c_bool,True);return True
+            if cmd==51:return True # input bitmask
+            if cmd==39 and ptr:set_value(ptr,C.c_uint,0);return True
+            if cmd==47 and ptr:set_value(ptr,C.c_int,3);return True
+            if cmd==49 and ptr:set_value(ptr,C.c_bool,False);return True
+            if cmd==50 and ptr:set_value(ptr,C.c_float,59.8261);return True
+            if cmd==59 and ptr:set_value(ptr,C.c_uint,0);return True
+            if cmd==61 and ptr:set_value(ptr,C.c_uint,1);return True
+            if cmd==21 and ptr:self.frame_time=FrameTime.from_buffer_copy(C.string_at(ptr,C.sizeof(FrameTime)));return True
+            if cmd==7:self.running=False;return True
+            if cmd in (6,60,11,18,32,35,36,37,42,55,69):return True
+            # No hardware rendering, raw internet, microphone, camera, sensors, or unsupported interfaces.
+            return False
+        except Exception as e:
+            self.fatal='Environment callback: '+str(e);return False
+    def input(self,port,device,index,id):
+        if port!=0:return 0
+        # shared input snapshot: mask, x, y, touch, last update monotonic ms
+        with self.state.get_lock(): mask,x,y,t,stamp=self.state[:]
+        if time.monotonic()*1000-stamp>700:mask=0;t=0
+        dev=device&255
+        if dev==1:
+            if id==256:return C.c_int16(mask&0xFFFF).value
+            if id<16:return (mask>>id)&1
+        if dev==6 and index==0:
+            if id==0:return x
+            if id==1:return y
+            if id==2:return int(bool(t))
+            if id==3:return 1 if t else 0
+        return 0
+    def video(self,data,w,h,pitch):
+        if not data or not w or not h or w>1024 or h>1024:return
+        now=time.monotonic()
+        if now-self.last_frame<1/24:return
+        self.last_frame=now
+        try:
+            n=pitch*h
+            if n>8*1024*1024:return
+            raw=C.string_at(data,n);self.frame_q.put_nowait((raw,w,h,pitch,self.pixel))
+        except queue.Full:pass
+        except Exception as e:self.fatal='Video callback: '+str(e)
+    def send(self,flags,data,size,dest):
+        # libretro flush hints use NULL/0; no queued transport here.
+        if not self.active or not data or not size:return
+        if size>65507 or dest not in (1-self.pid,0xFFFF):self.drop+=1;return
+        try:self.sock.sendto(C.string_at(data,size),self.peer);self.tx+=1
+        except (OSError,BlockingIOError):self.drop+=1
+    def receive(self):
+        if not self.active:return
+        for _ in range(128):
+            try:data,addr=self.sock.recvfrom(65507)
+            except BlockingIOError:break
+            except OSError:self.drop+=1;break
+            if addr!=self.peer or not data:continue
+            buf=C.create_string_buffer(data);self.net.receive(buf,len(data),1-self.pid);self.rx+=1
+    def start_network(self):
+        self.active=True;self.net.start(self.pid,self.send_cb,self.receive_cb)
+        if self.pid==0 and self.net.connected and not self.net.connected(1):raise RuntimeError('Core refused the second player')
+    def report(self,event,**kwargs):
+        try:self.report_q.put_nowait(dict(player=self.pid+1,event=event,**kwargs))
+        except queue.Full:pass
+    def load_battery(self):
+        try:
+            if self.savefile.exists():
+                raw=self.savefile.read_bytes();p=self.lib.retro_get_memory_data(0);n=self.lib.retro_get_memory_size(0)
+                if p and n and len(raw)==n:C.memmove(p,raw,n)
+        except OSError:pass
+    def save_battery(self):
+        try:
+            p=self.lib.retro_get_memory_data(0);n=self.lib.retro_get_memory_size(0)
+            if p and 0<n<=32*1024*1024:
+                raw=C.string_at(p,n);tmp=self.savefile.with_suffix('.tmp');tmp.write_bytes(raw);tmp.replace(self.savefile)
+        except Exception:pass
+    def run(self,barrier,stop):
+        barrier.wait(timeout=60);self.start_network();barrier.wait(timeout=20)
+        self.report('linked');deadline=time.perf_counter();start=deadline;last_save=start;last_report=start;frames=0
+        while not stop.is_set() and self.running:
+            self.receive()
+            if self.net.poll:self.net.poll()
+            if self.frame_time and self.frame_time.callback:self.frame_time.callback(round(1_000_000/self.fps))
+            self.lib.retro_run();frames+=1
+            if self.fatal:raise RuntimeError(self.fatal)
+            now=time.perf_counter()
+            if now-last_report>=1.0:
+                self.report('stats',fps=round(frames/(now-last_report),1),sent=self.tx,received=self.rx,dropped=self.drop);frames=0;last_report=now
+            if now-last_save>=5:self.save_battery();last_save=now
+            deadline+=1/self.fps
+            if deadline>now:time.sleep(deadline-now)
+            elif now-deadline>.1:deadline=now
+    def close(self):
+        if self.active:
+            try:
+                if self.pid==0 and self.net.disconnected:self.net.disconnected(1)
+                if self.net.stop:self.net.stop()
+            except Exception:pass
+            self.active=False
+        if self.loaded:self.save_battery();self.lib.retro_unload_game();self.loaded=False
+        if getattr(self,'inited',False):self.lib.retro_deinit();self.inited=False
+        self.sock.close()
+
+def worker(core,rom,pid,port,other,state,frames,reports,folder,barrier,stop):
+    obj=None
+    try:obj=Core(core,rom,pid,port,other,state,frames,reports,folder);obj.run(barrier,stop)
+    except BaseException as e:
+        try:reports.put(dict(player=pid+1,event='error',message=str(e)),timeout=1)
+        except Exception:pass
+        stop.set()
+        try:barrier.abort()
+        except Exception:pass
+    finally:
+        if obj:
+            try:obj.close()
+            except Exception:pass
+
+
+def encode_image(frame):
+    from PIL import Image
+    raw,w,h,pitch,pixel=frame
+    if pixel==1:im=Image.frombytes('RGB',(w,h),raw,'raw','BGRX',pitch,1)
+    elif pixel==2:im=Image.frombytes('RGB',(w,h),raw,'raw','BGR;16',pitch,1)
+    else:im=Image.frombytes('RGB',(w,h),raw,'raw','BGR;15',pitch,1)
+    b=io.BytesIO();im.save(b,'JPEG',quality=78,subsampling=0);return b.getvalue()
+
+class Room:
+    def __init__(self,states,frames,reports,stop):
+        self.states=states;self.frames=frames;self.reports=reports;self.stop=stop;self.keys=[secrets.token_urlsafe(24) for _ in states];self.images=[None,None];self.stats=[{},{}];self.versions=[0,0];self.cv=threading.Condition()
+        for i in range(2):threading.Thread(target=self.encode_loop,args=(i,),daemon=True).start()
+        threading.Thread(target=self.report_loop,daemon=True).start()
+    def encode_loop(self,i):
+        while not self.stop.is_set():
+            try:frame=self.frames[i].get(timeout=.25)
+            except queue.Empty:continue
+            try:
+                img=encode_image(frame)
+                with self.cv:self.images[i]=img;self.versions[i]+=1;self.cv.notify_all()
+            except Exception as e:print('Frame error:',e,flush=True)
+    def report_loop(self):
+        while True:
+            try:r=self.reports.get(timeout=.25)
+            except queue.Empty:
+                if self.stop.is_set():break
+                continue
+            i=r['player']-1;self.stats[i].update(r)
+            if r['event']!='stats':print(json.dumps(r),flush=True)
+    def player(self,key):
+        for i,k in enumerate(self.keys):
+            if secrets.compare_digest(k,key):return i
+        return None
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version='HTTP/1.1'
+    def log_message(self,*args):pass
+    def parse(self):
+        u=urlsplit(self.path);k=parse_qs(u.query).get('key',[''])[0];return u.path,self.server.room.player(k)
+    def reply(self,code,data=b'',content='text/plain; charset=utf-8'):
+        self.send_response(code);self.send_header('Content-Type',content);self.send_header('Content-Length',str(len(data)));self.send_header('Cache-Control','no-store');self.send_header('Referrer-Policy','no-referrer');self.send_header('X-Content-Type-Options','nosniff');self.end_headers()
+        if data:self.wfile.write(data)
+    def do_GET(self):
+        path,i=self.parse();room=self.server.room
+        if i is None:return self.reply(403,b'Use the private player link printed by DS Library Host.')
+        try:
+            if path=='/':return self.reply(200,(ROOT/'player.html').read_bytes(),'text/html; charset=utf-8')
+            if path=='/frame':
+                if room.images[i] is None:return self.reply(204)
+                return self.reply(200,room.images[i],'image/jpeg')
+            if path=='/status':return self.reply(200,json.dumps({'player':i+1,'stats':room.stats[i],'peer':room.stats[1-i],'stopped':room.stop.is_set()}).encode(),'application/json')
+            return self.reply(404)
+        except (BrokenPipeError,ConnectionResetError):pass
+    def do_POST(self):
+        path,i=self.parse();room=self.server.room
+        if i is None or path!='/input':return self.reply(403)
+        try:
+            size=int(self.headers.get('Content-Length','0'))
+            if not 1<=size<=512 or self.headers.get('Content-Type','').split(';')[0]!='application/json':return self.reply(400)
+            data=json.loads(self.rfile.read(size));mask=int(data.get('mask',0))&0xFFF;x=max(-32767,min(32767,int(data.get('x',0))));y=max(-32767,min(32767,int(data.get('y',0))));touch=1 if data.get('touch') else 0
+            with room.states[i].get_lock():room.states[i][:]=[mask,x,y,touch,int(time.monotonic()*1000)]
+            self.reply(204)
+        except (ValueError,TypeError,AttributeError,OverflowError):self.reply(400)
+        except (BrokenPipeError,ConnectionResetError):pass
+
+
+def local_ip():
+    s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
+    try:s.connect(('192.0.2.1',9));return s.getsockname()[0]
+    except OSError:return '127.0.0.1'
+    finally:s.close()
+
+def free_ports():
+    sockets=[socket.socket(socket.AF_INET,socket.SOCK_DGRAM) for _ in range(2)]
+    try:
+        for s in sockets:s.bind(('127.0.0.1',0))
+        return [s.getsockname()[1] for s in sockets]
+    finally:
+        for s in sockets:s.close()
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('rom',nargs='?',help='your own .nds file');p.add_argument('--core',help='existing native melonDS DS libretro library');p.add_argument('--bind',default=None,help='your computer local Wi-Fi address');p.add_argument('--port',default=8768,type=int);args=p.parse_args()
+    try:import PIL
+    except ImportError:raise SystemExit('Install Pillow first: python3 -m pip install Pillow')
+    if not args.rom:
+        print('Drag your .nds file into this Terminal window, then press Enter: ',end='',flush=True)
+        import shlex
+        s=input().strip()
+        try:parts=shlex.split(s);args.rom=parts[0] if len(parts)==1 else s
+        except ValueError:args.rom=s
+        if not Path(args.rom).is_file():args.rom=s.strip('"\'')
+    rom=Path(args.rom).expanduser().resolve()
+    if not rom.is_file() or rom.suffix.lower()!='.nds' or not 512<=rom.stat().st_size<=512*1024*1024:raise SystemExit('Choose a valid .nds file. No ROM is included.')
+    core=Path(args.core).expanduser().resolve() if args.core else download_core()
+    if not core.is_file():raise SystemExit('Native core not found.')
+    with rom.open('rb') as f:
+        digest=hashlib.sha256()
+        for block in iter(lambda:f.read(1024*1024),b''):digest.update(block)
+    folder=ROOT/'multiplayer-saves'/digest.hexdigest()[:20];folder.mkdir(parents=True,exist_ok=True)
+    addr=args.bind or local_ip()
+    if addr in ('0.0.0.0','::'):raise SystemExit('Use a specific local network IP, not all network interfaces.')
+    print('Local private multiplayer only. Keep this computer running. Close with Ctrl+C. No Firebase changes.',flush=True)
+    ctx=mp.get_context('spawn');stop=ctx.Event();states=[ctx.Array('q',[0,0,0,0,0],lock=True) for _ in range(2)];frames=[ctx.Queue(2) for _ in range(2)];reports=ctx.Queue(100);barrier=ctx.Barrier(2);ports=free_ports();room=Room(states,frames,reports,stop)
+    server=ThreadingHTTPServer((addr,args.port),Handler);server.daemon_threads=True;server.room=room
+    players=[ctx.Process(target=worker,args=(str(core),str(rom),i,ports[i],ports[1-i],states[i],frames[i],reports,str(folder),barrier,stop),daemon=False) for i in range(2)]
+    try:
+        for proc in players:proc.start()
+        print('\nOPEN ON SEPARATE PHONES (same Wi-Fi):',flush=True)
+        for i,k in enumerate(room.keys):print(f'Player {i+1}: http://{addr}:{args.port}/?key={k}',flush=True)
+        print('Keep the links private. No port forwarding. Start Mario vs. Luigi on both once the screens appear.\n',flush=True)
+        server.timeout=.25
+        while not stop.is_set():
+            server.handle_request()
+            if any(proc.exitcode is not None for proc in players):
+                for i,proc in enumerate(players):
+                    if proc.exitcode not in (None,0):print(f'Player {i+1} native process exited with code {proc.exitcode}',flush=True)
+                stop.set()
+        time.sleep(.25)
+        for i,s in enumerate(room.stats):
+            if s.get('event')=='error':print(f'Player {i+1}: {s.get("message")}',flush=True)
+    except KeyboardInterrupt:pass
+    finally:
+        stop.set();server.server_close()
+        for proc in players:
+            if proc.pid is None:continue
+            proc.join(3)
+            if proc.is_alive():proc.terminate();proc.join()
+        print('Host stopped. Multiplayer battery saves are separate from DS Library.',flush=True)
+
+if __name__=='__main__':mp.freeze_support();main()

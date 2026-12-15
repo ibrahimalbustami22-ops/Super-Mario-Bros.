@@ -1,0 +1,55 @@
+"""API tests with a fake native core. No commercial ROMs or live Firebase credentials needed."""
+import os, tempfile, time
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+from fastapi.testclient import TestClient
+import server
+
+def fake_uid(req):
+    return server.auth_header(req).removeprefix("firebase-")
+
+def fake_start(self):
+    if self.received!=self.size:raise server.HTTPException(409,"Game upload incomplete")
+    self.stop_event=server.CTX.Event()
+    self.room=SimpleNamespace(states=[server.CTX.Array("q",[0]*5),server.CTX.Array("q",[0]*5)],images=[b"one",b"two"],stats=[{"fps":60},{"fps":60}],frames=[],reports=__import__("queue").Queue())
+    self.room.reports.close=lambda:None;self.room.reports.cancel_join_thread=lambda:None
+
+def hdr(k):return {"Authorization":"Bearer "+k}
+
+def main():
+    with tempfile.TemporaryDirectory() as d:
+        core=Path(d)/"fake.so";core.touch()
+        with patch.object(server,"CORE",core),patch.object(server,"firebase_uid",fake_uid),patch.object(server.Session,"start",fake_start),TestClient(server.app) as c:
+            assert c.get("/").json()["coreReady"]
+            assert c.post("/api/rooms",json={"size":512}).status_code==401
+            assert c.post("/api/rooms",headers=hdr("firebase-player1"),json={"size":10}).status_code==400
+            r=c.post("/api/rooms",headers=hdr("firebase-player1"),json={"size":512})
+            assert r.status_code==200,r.text
+            info=r.json();base="/api/rooms/"+info["code"];host=hdr(info["key"])
+            sess=server.rooms[info["code"]];folder=sess.directory
+            assert c.post("/api/rooms",headers=hdr("firebase-other"),json={"size":512}).status_code==503
+            assert c.post(base+"/start",headers=host).status_code==409
+            assert c.post(base+"/upload/1",headers=host,content=b"a"*512).status_code==409
+            assert c.post(base+"/upload/0",headers=hdr("invalid"),content=b"a"*512).status_code==403
+            assert c.post(base+"/upload/0",headers=host,content=b"a"*512).json()["received"]==512
+            assert c.post(base+"/start",headers=host).status_code==200
+            assert c.post(base+"/join",headers=hdr("firebase-player2"),json={"invite":"wrong"}).status_code==403
+            assert c.post(base+"/join",headers=hdr("firebase-player1"),json={"invite":info["invite"]}).status_code==409
+            g=c.post(base+"/join",headers=hdr("firebase-player2"),json={"invite":info["invite"]})
+            assert g.status_code==200,g.text
+            guest=hdr(g.json()["key"])
+            assert c.post(base+"/join",headers=hdr("firebase-player3"),json={"invite":info["invite"]}).status_code==409
+            assert c.get(base+"/frame",headers=host).content==b"one"
+            assert c.get(base+"/frame",headers=guest).content==b"two"
+            assert c.get(base+"/frame",headers=hdr("invalid")).status_code==403
+            for headers,mask in [(host,256),(guest,1)]:
+                r=c.post(base+"/input",headers=headers,json={"mask":mask,"x":0,"y":0,"touch":False})
+                assert r.status_code==204,r.text
+            assert sess.room.states[0][0]==256 and sess.room.states[1][0]==1
+            assert c.get(base+"/status",headers=guest).json()["player"]==2
+            assert c.delete(base,headers=guest).status_code==204
+            assert not folder.exists() and not server.rooms
+            assert c.get(base+"/status",headers=host).status_code==404
+    print("PASS: authentication gate, size/offset validation, capacity limit, two distinct players, independent controls and screens, invite check, room cleanup.")
+if __name__=="__main__":main()

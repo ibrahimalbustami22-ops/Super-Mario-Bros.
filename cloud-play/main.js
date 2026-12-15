@@ -12,7 +12,7 @@ try{const u=new URL(cloud);cloudReady=u.protocol==='https:'&&u.pathname==='/'&&!
 let user,library,games=[],file=null,role=null,key='',code='',busy=false,version=0,inputBusy=false,dirty=true,lastInput='',lastFrame=0;
 let selection=0;const canvas=$('screen'),ctx=canvas.getContext('2d',{alpha:false});ctx.imageSmoothingEnabled=false;
 let keyboard=0,pad=0,pointers=new Map(),touchId=null,x=0,y=0,touch=false;
-let streamSocket=null,streamReady=false,streamMode='connecting',streamFrames=0,streamSample=0;
+let streamSocket=null,streamDecoder=null,streamReady=false,streamMode='connecting',streamFrames=0,streamSample=0;
 function update(){
   $('host').disabled=!user||!cloudReady||!file||busy||!!role;$('join').disabled=!user||!cloudReady||busy||!!role;
   $('game').disabled=busy||!!role;$('file').disabled=busy||!!role;$('joinCode').disabled=busy||!!role;
@@ -86,7 +86,8 @@ async function end(message='Left room.'){
 $('host').onclick=host;$('join').onclick=join;$('leave').onclick=()=>end();
 $('copy').onclick=async()=>{try{await navigator.clipboard.writeText($('roomLink').value);status('Invite copied.');}catch{$('roomLink').select();status('Copy the selected invite.');}};
 function closeStream(){
-  const old=streamSocket;streamSocket=null;streamReady=false;
+  const old=streamSocket,decoder=streamDecoder;streamSocket=null;streamDecoder=null;streamReady=false;
+  if(decoder){try{decoder.close();}catch{}}
   if(old){try{old.close();}catch{}}
 }
 async function renderFrame(blob,t){
@@ -99,27 +100,72 @@ async function renderFrame(blob,t){
     try{const img=new Image();img.src=url;await img.decode();if(t===version){ctx.drawImage(img,0,0,256,384);lastFrame=Date.now();streamFrames++;}}finally{URL.revokeObjectURL(url);}
   }
 }
-function openStream(t){
+async function openStream(t,preferH264=true){
   streamMode='connecting';streamReady=false;
-  let ws,decodeBusy=false,timer=null,fellBack=false;
+  let ws,decodeBusy=false,timer=null,fellBack=false,config=null,codecMode='jpeg',waitingKey=true,lastTimestamp=0,firstDecoded=false;
+  if(preferH264&&typeof VideoDecoder==='function'&&typeof EncodedVideoChunk==='function'){
+    const candidate={codec:'avc1.42C01F',codedWidth:256,codedHeight:384,optimizeForLatency:true,hardwareAcceleration:'prefer-hardware'};
+    try{if((await VideoDecoder.isConfigSupported(candidate)).supported)config=candidate;}catch{}
+    if(!config){delete candidate.hardwareAcceleration;try{if((await VideoDecoder.isConfigSupported(candidate)).supported)config=candidate;}catch{}}
+  }
+  if(t!==version)return;
   function fallback(){
     if(fellBack||t!==version)return;
     fellBack=true;clearTimeout(timer);closeStream();streamMode='HTTP fallback';frameLoop(t);sendInput(true);
   }
+  function jpegFallback(){
+    if(fellBack||t!==version||streamSocket!==ws)return;
+    fellBack=true;clearTimeout(timer);closeStream();openStream(t,false);
+  }
+  function startDecoder(){
+    if(!config)throw Error('H.264 unavailable');
+    const decoder=new VideoDecoder({
+      output:frame=>{
+        try{if(t===version&&streamSocket===ws){ctx.drawImage(frame,0,0,256,384);lastFrame=Date.now();streamFrames++;firstDecoded=true;}}
+        finally{frame.close();}
+      },
+      error:()=>jpegFallback()
+    });
+    streamDecoder=decoder;decoder.configure(config);waitingKey=true;firstDecoded=false;
+    setTimeout(()=>{if(!firstDecoded&&codecMode==='h264'&&streamDecoder===decoder)jpegFallback();},5000);
+  }
   try{
     const url=new URL(cloud+endpoint('/stream'));url.protocol='wss:';
-    ws=new WebSocket(url);streamSocket=ws;ws.binaryType='blob';
+    ws=new WebSocket(url);streamSocket=ws;ws.binaryType='arraybuffer';
     timer=setTimeout(fallback,5000);
-    ws.onopen=()=>{if(t===version&&streamSocket===ws)ws.send(JSON.stringify({key}));};
+    ws.onopen=()=>{if(t===version&&streamSocket===ws)ws.send(JSON.stringify({key,codec:config?'h264':'jpeg'}));};
     ws.onmessage=async event=>{
       if(t!==version||streamSocket!==ws)return;
       if(typeof event.data==='string'){
-        try{if(JSON.parse(event.data).ready){clearTimeout(timer);streamReady=true;streamMode='WebSocket';sendInput(true);}}catch{}
+        let msg;try{msg=JSON.parse(event.data);}catch{return;}
+        if(msg.ready||msg.codec){
+          try{
+            if(msg.codec==='h264'){
+              codecMode='h264';startDecoder();streamMode='H.264 / WebSocket';
+            }else{
+              const old=streamDecoder;streamDecoder=null;if(old){try{old.close();}catch{}}
+              codecMode='jpeg';streamMode='JPEG / WebSocket';
+            }
+            clearTimeout(timer);streamReady=true;sendInput(true);
+          }catch{jpegFallback();}
+        }
         return;
       }
-      if(!streamReady||decodeBusy)return;
-      decodeBusy=true;
-      try{await renderFrame(event.data,t);}catch{}finally{decodeBusy=false;}
+      if(!streamReady)return;
+      if(codecMode==='h264'){
+        const decoder=streamDecoder;if(!decoder||decoder.state!=='configured')return;
+        try{
+          const packet=new Uint8Array(event.data);if(packet.length<2)return;
+          const keyframe=packet[0]===1;
+          if(decoder.decodeQueueSize>=6){decoder.reset();decoder.configure(config);waitingKey=true;}
+          if(waitingKey&&!keyframe)return;
+          waitingKey=false;lastTimestamp=Math.max(lastTimestamp+1,Math.round(performance.now()*1000));
+          decoder.decode(new EncodedVideoChunk({type:keyframe?'key':'delta',timestamp:lastTimestamp,duration:16667,data:packet.subarray(1)}));
+        }catch{jpegFallback();}
+      }else{
+        if(decodeBusy)return;decodeBusy=true;
+        try{await renderFrame(new Blob([event.data],{type:'image/jpeg'}),t);}catch{}finally{decodeBusy=false;}
+      }
     };
     ws.onerror=fallback;ws.onclose=fallback;
   }catch{fallback();}

@@ -62,10 +62,11 @@ class Session:
         if not CORE.is_file():raise HTTPException(503,"Native emulator is not installed")
         self.stop_event=CTX.Event();states=[CTX.Array("q",[0,0,0,0,0],lock=True) for _ in range(2)]
         frames=[CTX.Queue(2) for _ in range(2)];reports=CTX.Queue(100);self.barrier=barrier=CTX.Barrier(2);ports=free_ports()
-        self.room=Room(states,frames,reports,self.stop_event)
+        self.video_modes=[CTX.Value('i',0) for _ in range(2)]
+        self.room=Room(states,frames,reports,self.stop_event,self.video_modes)
         try:
             for i in range(2):
-                p=CTX.Process(target=worker,args=(str(CORE),str(self.rom),i,ports[i],ports[1-i],states[i],frames[i],reports,str(self.directory),barrier,self.stop_event))
+                p=CTX.Process(target=worker,args=(str(CORE),str(self.rom),i,ports[i],ports[1-i],states[i],frames[i],reports,str(self.directory),barrier,self.stop_event,self.video_modes[i]))
                 p.start();self.processes.append(p)
         except BaseException:
             self.stop_event.set();raise
@@ -74,6 +75,7 @@ class Session:
         self.guest=None;self.seen[1]=None;self.keys[1]=secrets.token_urlsafe(32)
         self.last_frame[1]=0.;self.last_input[1]=0.
         if self.room:
+            self.room.select_stream(1,0)
             with self.room.states[1].get_lock():self.room.states[1][:]=[0,0,0,0,0]
     def terminate(self):
         with self.mutex:
@@ -256,7 +258,7 @@ async def stream(ws:WebSocket,code:str):
     if ws.headers.get("origin")!=ORIGIN:
         await ws.close(code=1008);return
     await ws.accept()
-    tasks=[]
+    tasks=[];stream_room=None;stream_i=None;epoch=None
     try:
         raw=await asyncio.wait_for(ws.receive_text(),timeout=5)
         if len(raw)>256:raise ValueError("Authentication message too large")
@@ -264,19 +266,38 @@ async def stream(ws:WebSocket,code:str):
         if not isinstance(token,str) or len(token)>128:raise ValueError("Invalid key")
         sess,i=player_token(code,token)
         if not sess.room:raise ValueError("Game not started")
-        await ws.send_json({"ready":True})
+        stream_room=sess.room;stream_i=i
+        requested=data.get("codec")
+        want_h264=requested=="h264" and stream_room.video_modes is not None
+        epoch=stream_room.select_stream(i,int(want_h264))
+        if requested is None:await ws.send_json({"ready":True})
+        else:await ws.send_json({"ready":True,"codec":"h264" if want_h264 else "jpeg"})
         async def send_frames():
-            last=-1
+            last=-1;last_seq=-1;waiting=True;fast=want_h264
             while True:
                 with sess.mutex:
                     if sess.closed or not equal(token,sess.keys[i]) or sess.stop_event.is_set():return
-                    room=sess.room
-                with room.cv:
-                    version,img=room.versions[i],room.images[i]
-                if img and version!=last:
-                    await asyncio.wait_for(ws.send_bytes(img),timeout=2)
-                    last=version
-                await asyncio.sleep(.012)
+                with stream_room.cv:
+                    if stream_room.stream_epoch[i]!=epoch:return
+                    mode=stream_room.modes[i]
+                    if mode==1:packets=[p for p in stream_room.h264_packets[i] if p[0]>last_seq]
+                    else:version,img=stream_room.versions[i],stream_room.images[i]
+                if fast and mode!=1:
+                    fast=False;await ws.send_json({"codec":"jpeg"})
+                if mode==1:
+                    if packets:
+                        if last_seq>=0 and packets[0][0]!=last_seq+1:waiting=True
+                        if len(packets)>6:waiting=True
+                        if waiting:
+                            keys=[k for k,p in enumerate(packets) if p[1]]
+                            if keys:packets=packets[keys[-1]:];waiting=False
+                            else:last_seq=packets[-1][0];packets=[]
+                        for seq,key,packet in packets:
+                            await asyncio.wait_for(ws.send_bytes(bytes([int(key)])+packet),timeout=2)
+                            last_seq=seq
+                elif img and version!=last:
+                    await asyncio.wait_for(ws.send_bytes(img),timeout=2);last=version
+                await asyncio.sleep(.005 if mode==1 else .012)
         async def receive_inputs():
             while True:
                 raw=await ws.receive_text()
@@ -291,6 +312,7 @@ async def stream(ws:WebSocket,code:str):
     finally:
         for task in tasks:task.cancel()
         if tasks:await asyncio.gather(*tasks,return_exceptions=True)
+        if stream_room is not None and epoch is not None:stream_room.select_stream(stream_i,0,expected=epoch)
         try:await ws.close()
         except (RuntimeError,WebSocketDisconnect):pass
 

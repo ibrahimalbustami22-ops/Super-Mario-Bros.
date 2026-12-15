@@ -12,8 +12,10 @@ def fake_uid(req):
 def fake_start(self):
     if self.received!=self.size:raise server.HTTPException(409,"Game upload incomplete")
     self.stop_event=server.CTX.Event()
-    self.room=SimpleNamespace(states=[server.CTX.Array("q",[0]*5),server.CTX.Array("q",[0]*5)],images=[b"one",b"two"],versions=[1,1],cv=threading.Condition(),stats=[{"fps":60},{"fps":60}],frames=[],reports=__import__("queue").Queue())
-    self.room.reports.close=lambda:None;self.room.reports.cancel_join_thread=lambda:None
+    self.video_modes=[server.CTX.Value('i',0) for _ in range(2)]
+    self.room=server.Room([server.CTX.Array("q",[0]*5),server.CTX.Array("q",[0]*5)],[server.CTX.Queue(2),server.CTX.Queue(2)],server.CTX.Queue(),self.stop_event,self.video_modes)
+    with self.room.cv:
+        self.room.images=[b"one",b"two"];self.room.versions=[1,1];self.room.stats=[{"fps":60},{"fps":60}]
 
 def hdr(k):return {"Authorization":"Bearer "+k}
 
@@ -46,6 +48,7 @@ def main():
             with c.websocket_connect(base+"/stream",headers={"origin":server.ORIGIN}) as ws:
                 ws.send_json({"key":info["key"]})
                 assert ws.receive_json()=={"ready":True}
+                with sess.room.cv:sess.room.images[0]=b"one";sess.room.versions[0]+=1
                 assert ws.receive_bytes()==b"one"
                 ws.send_json({"mask":32,"x":0,"y":0,"touch":False})
                 for _ in range(20):
@@ -57,7 +60,28 @@ def main():
             with c.websocket_connect(base+"/stream",headers={"origin":server.ORIGIN}) as ws:
                 ws.send_json({"key":g.json()["key"]})
                 assert ws.receive_json()=={"ready":True}
+                with sess.room.cv:sess.room.images[1]=b"two";sess.room.versions[1]+=1
                 assert ws.receive_bytes()==b"two"
+            # Real encoder, synthetic color frame. Check Annex B keyframe and delta transport.
+            import av
+            raw=(bytes([0,0,255,0])*256*384,256,384,1024,1)
+            decoder=av.CodecContext.create('h264','r')
+            with c.websocket_connect(base+"/stream",headers={"origin":server.ORIGIN}) as ws:
+                ws.send_json({"key":info["key"],"codec":"h264"})
+                assert ws.receive_json()=={"ready":True,"codec":"h264"}
+                assert sess.video_modes[0].value==1
+                sess.room.frames[0].put(raw,timeout=1)
+                packet=ws.receive_bytes()
+                assert packet[0]==1
+                assert len(decoder.decode(av.Packet(packet[1:])))==1
+                sess.room.frames[0].put(raw,timeout=1)
+                packet=ws.receive_bytes()
+                assert len(decoder.decode(av.Packet(packet[1:])))==1
+            # Server returns to JPEG on disconnect rather than encoding unused H.264.
+            for _ in range(100):
+                if sess.video_modes[0].value==0:break
+                time.sleep(.01)
+            assert sess.video_modes[0].value==0
             with c.websocket_connect(base+"/stream",headers={"origin":server.ORIGIN}) as ws:
                 ws.send_json({"key":"wrong"})
                 assert ws.receive()["type"]=="websocket.close"
@@ -88,5 +112,5 @@ def main():
             assert c.delete(base,headers=host).status_code==204
             assert not folder.exists() and not server.rooms
             assert c.get(base+"/status",headers=host).status_code==404
-    print("PASS: authentication gate, size/offset validation, capacity limit, two distinct players, independent controls and screens, invite check, room cleanup.")
+    print("PASS: H.264 and JPEG stream, real codec decode, authenticated room, guest reconnect, controls and cleanup.")
 if __name__=="__main__":main()

@@ -4,6 +4,8 @@ No ROMs or emulator binaries are bundled. Experimental native frontend; not cert
 """
 import argparse, ctypes as C, hashlib, io, json, multiprocessing as mp, os, platform, queue, secrets, socket, sys, time, urllib.request, zipfile, threading, signal
 from pathlib import Path
+from collections import deque
+from fractions import Fraction
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlsplit, parse_qs
 
@@ -75,7 +77,8 @@ def download_core():
     return out
 
 class Core:
-    def __init__(self,core,rom,pid,net_port,peer_port,state,frame_q,report_q,session_dir):
+    def __init__(self,core,rom,pid,net_port,peer_port,state,frame_q,report_q,session_dir,video_mode=None):
+        self.video_mode=video_mode
         self.pid=pid; self.state=state; self.frame_q=frame_q; self.report_q=report_q; self.net=None;self.frame_time=None; self.pixel=0;self.last_frame=0.;self.frame_count=0;self.tx=0;self.rx=0;self.drop=0;self.active=False;self.fatal='';self.last_report=0.;self.options={};self.refs=[];self.running=True;self.loaded=False;self.ready=False
         self.dir=Path(session_dir)/f'player-{pid+1}';self.dir.mkdir(parents=True,exist_ok=True);self.system_dir=Path(session_dir)/'system';self.system_dir.mkdir(exist_ok=True)
         self.strings={9:os.fsencode(self.system_dir),30:os.fsencode(self.dir),31:os.fsencode(self.dir),38:f'DS-Library-P{pid+1}'.encode()}
@@ -168,8 +171,9 @@ class Core:
     def video(self,data,w,h,pitch):
         if not data or not w or not h or w>1024 or h>1024:return
         now=time.monotonic()
-        # Capture about every other frame on a 60 Hz DS. Allow small timing jitter.
-        if now-self.last_frame<1/32:return
+        # H.264 mode captures every DS frame (up to ~60 FPS); legacy JPEG remains ~30 FPS.
+        fast=self.video_mode is not None and self.video_mode.value==1
+        if now-self.last_frame<(1/120 if fast else 1/32):return
         self.last_frame=now
         try:
             n=pitch*h
@@ -236,9 +240,9 @@ class Core:
         if getattr(self,'inited',False):self.lib.retro_deinit();self.inited=False
         self.sock.close()
 
-def worker(core,rom,pid,port,other,state,frames,reports,folder,barrier,stop):
+def worker(core,rom,pid,port,other,state,frames,reports,folder,barrier,stop,video_mode=None):
     obj=None
-    try:obj=Core(core,rom,pid,port,other,state,frames,reports,folder);obj.run(barrier,stop)
+    try:obj=Core(core,rom,pid,port,other,state,frames,reports,folder,video_mode);obj.run(barrier,stop)
     except BaseException as e:
         try:reports.put(dict(player=pid+1,event='error',message=str(e)),timeout=1)
         except Exception:pass
@@ -251,33 +255,87 @@ def worker(core,rom,pid,port,other,state,frames,reports,folder,barrier,stop):
             except Exception:pass
 
 
-def encode_image(frame):
+def frame_image(frame):
     from PIL import Image
     raw,w,h,pitch,pixel=frame
-    if pixel==1:im=Image.frombytes('RGB',(w,h),raw,'raw','BGRX',pitch,1)
-    elif pixel==2:im=Image.frombytes('RGB',(w,h),raw,'raw','BGR;16',pitch,1)
-    else:im=Image.frombytes('RGB',(w,h),raw,'raw','BGR;15',pitch,1)
-    b=io.BytesIO();im.save(b,'JPEG',quality=64,subsampling=2);return b.getvalue()
+    if pixel==1:return Image.frombytes('RGB',(w,h),raw,'raw','BGRX',pitch,1)
+    if pixel==2:return Image.frombytes('RGB',(w,h),raw,'raw','BGR;16',pitch,1)
+    return Image.frombytes('RGB',(w,h),raw,'raw','BGR;15',pitch,1)
+
+def encode_image(frame):
+    b=io.BytesIO();frame_image(frame).save(b,'JPEG',quality=64,subsampling=2);return b.getvalue()
+
+class H264Encoder:
+    """One low-latency, independent Annex B bitstream per DS screen pair."""
+    def __init__(self):
+        import av
+        self.av=av;self.index=0
+        self.codec=av.CodecContext.create('libx264','w')
+        c=self.codec;c.width=256;c.height=384;c.pix_fmt='yuv420p';c.time_base=Fraction(1,60)
+        c.framerate=Fraction(60,1);c.bit_rate=1000000;c.gop_size=15;c.max_b_frames=0;c.thread_count=1
+        c.options={'preset':'ultrafast','tune':'zerolatency','profile':'baseline','level':'3.1','x264-params':'repeat-headers=1:annexb=1:scenecut=0:open-gop=0:vbv-maxrate=1300:vbv-bufsize=130'}
+        c.open()
+    def encode(self,frame):
+        im=frame_image(frame)
+        if im.size!=(256,384):
+            from PIL import Image
+            im=im.resize((256,384),Image.Resampling.NEAREST)
+        f=self.av.VideoFrame.from_image(im);f.pts=self.index;f.time_base=Fraction(1,60);self.index+=1
+        return [(bool(p.is_keyframe),bytes(p)) for p in self.codec.encode(f)]
 
 class Room:
-    def __init__(self,states,frames,reports,stop):
+    def __init__(self,states,frames,reports,stop,video_modes=None):
         self.states=states;self.frames=frames;self.reports=reports;self.stop=stop;self.keys=[secrets.token_urlsafe(24) for _ in states];self.images=[None,None];self.stats=[{},{}];self.versions=[0,0];self.cv=threading.Condition()
+        self.video_modes=video_modes;self.modes=[0,0];self.stream_epoch=[0,0]
+        self.h264_packets=[deque(maxlen=18),deque(maxlen=18)];self.h264_seq=[0,0]
         for i in range(2):threading.Thread(target=self.encode_loop,args=(i,),daemon=True).start()
         threading.Thread(target=self.report_loop,daemon=True).start()
+    def select_stream(self,i,mode,expected=None):
+        # The epoch ensures an older socket cannot reset a newer connection.
+        with self.cv:
+            if expected is not None and self.stream_epoch[i]!=expected:return None
+            self.stream_epoch[i]+=1;mode=int(bool(mode and self.video_modes is not None));self.modes[i]=mode
+            if self.video_modes is not None:self.video_modes[i].value=mode
+            self.h264_packets[i].clear();self.images[i]=None;self.cv.notify_all()
+            return self.stream_epoch[i]
     def encode_loop(self,i):
+        encoder=None;encoder_epoch=-1
         while not self.stop.is_set():
             try:frame=self.frames[i].get(timeout=.25)
             except queue.Empty:continue
+            except (ValueError,OSError,EOFError):return
+            with self.cv:mode,epoch=self.modes[i],self.stream_epoch[i]
             try:
-                img=encode_image(frame)
-                with self.cv:self.images[i]=img;self.versions[i]+=1;self.cv.notify_all()
-            except Exception as e:print('Frame error:',e,flush=True)
+                if mode==1:
+                    if encoder is None or encoder_epoch!=epoch:encoder=H264Encoder();encoder_epoch=epoch
+                    packets=encoder.encode(frame)
+                    with self.cv:
+                        if self.stream_epoch[i]!=epoch or self.modes[i]!=1:continue
+                        for key,data in packets:
+                            self.h264_seq[i]+=1;self.h264_packets[i].append((self.h264_seq[i],key,data))
+                        self.cv.notify_all()
+                else:
+                    encoder=None
+                    img=encode_image(frame)
+                    with self.cv:
+                        if self.stream_epoch[i]!=epoch or self.modes[i]!=0:continue
+                        self.images[i]=img;self.versions[i]+=1;self.cv.notify_all()
+            except Exception as e:
+                print('Frame error:',e,flush=True)
+                if mode==1:
+                    encoder=None
+                    with self.cv:
+                        if self.stream_epoch[i]==epoch:
+                            self.modes[i]=0
+                            if self.video_modes is not None:self.video_modes[i].value=0
+                            self.h264_packets[i].clear();self.cv.notify_all()
     def report_loop(self):
         while True:
             try:r=self.reports.get(timeout=.25)
             except queue.Empty:
                 if self.stop.is_set():break
                 continue
+            except (ValueError,OSError,EOFError):return
             i=r['player']-1;self.stats[i].update(r)
             if r['event']!='stats':print(json.dumps(r),flush=True)
     def player(self,key):

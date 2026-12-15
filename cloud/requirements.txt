@@ -5,3 +5,4 @@ google-auth>=2.37,<3
 requests>=2.32,<3
 CacheControl>=0.14,<1
 websockets>=14,<17
+av>=14,<17

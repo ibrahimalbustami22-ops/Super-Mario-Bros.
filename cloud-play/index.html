@@ -3,10 +3,54 @@
 <style>
 :root{color-scheme:dark;background:#10141c;color:#f1f4fc;font:16px system-ui;--accent:#6269e8}
 *{box-sizing:border-box}body{margin:0}main{max-width:550px;margin:auto;padding:20px max(15px,env(safe-area-inset-left)) 30px}a{color:#b4bcff}h1{font-size:27px;margin:16px 0 6px}p{line-height:1.45;color:#bcc9e0;margin:10px 0}section{padding:16px;background:#1a2233;border:1px solid #34415a;border-radius:16px;margin:14px 0}button,input,select{font:inherit;border:1px solid #46536e;color:white;background:#253149;border-radius:11px;padding:12px;width:100%;margin:5px 0}button{cursor:pointer;font-weight:650;touch-action:none}button.primary{background:var(--accent);border-color:var(--accent)}button:disabled{opacity:.45;cursor:default}label{display:block;color:#bbc8dd;font-size:14px;margin-top:8px}input[type=file]{font-size:13px}#status{min-height:25px;overflow-wrap:anywhere}#roomLink{font:12px ui-monospace,monospace}#play{padding:10px}canvas,video{display:block;width:min(100%,350px);aspect-ratio:2/3;object-fit:contain;margin:0 auto;background:#05070b;border-radius:9px;touch-action:none;image-rendering:pixelated}#remoteCanvas{position:absolute;left:-10000px;top:0;width:256px;height:384px;pointer-events:none}#pad{max-width:440px;margin:auto;user-select:none;-webkit-user-select:none;touch-action:none}.shoulders,.start{display:flex;gap:14px;justify-content:space-between}.shoulders button{max-width:35%}.start{justify-content:center}.start button{max-width:32%;font-size:12px}.controls{display:flex;justify-content:space-between;align-items:center;gap:22px;margin:8px 0}.cross{width:150px;display:grid;grid-template-columns:repeat(3,1fr);grid-template-rows:repeat(3,47px);gap:2px}.cross button,.face button{padding:0;margin:0;font-size:20px;border-radius:12px;background:#36435e}.face{width:150px;display:grid;grid-template-columns:repeat(3,1fr);grid-template-rows:repeat(3,47px);gap:2px}.face button{border-radius:50%}.cross button.active,.face button.active,button.active{background:#727af5;border-color:#a8adff}.up,.x{grid-column:2;grid-row:1}.left,.y{grid-column:1;grid-row:2}.right,.a{grid-column:3;grid-row:2}.down,.b{grid-column:2;grid-row:3}#stats{font-size:12px;white-space:pre-line;color:#abb9d4}small{color:#aebbd4}[hidden]{display:none!important}
+
+/* A single set of buttons reflows; no duplicate input bindings on rotation. */
+#play{--key:47px;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
+#play button,#play canvas{touch-action:none;-webkit-tap-highlight-color:transparent}
+#stage{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);grid-template-areas:"screen screen" "left right";gap:10px;align-items:center;min-width:0}
+#screenHolder{grid-area:screen;display:flex;align-items:center;justify-content:center;min-width:0;min-height:0}
+#screen{max-width:100%;height:auto;aspect-ratio:2/3}
+.control-side{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;min-width:0;touch-action:none}
+.left-pad{grid-area:left}.right-pad{grid-area:right}
+.control-side .cross,.control-side .face{width:min(100%,calc(3 * var(--key) + 4px));grid-template-rows:repeat(3,var(--key))}
+.control-side .small-control{margin:0;width:min(100%,100px);padding:8px 4px;font-size:13px}
+.play-tools{display:flex;flex-wrap:wrap;align-items:center;gap:7px;margin-bottom:8px}
+.play-tools select,.play-tools button{width:auto;max-width:100%;margin:0;padding:8px;font-size:12px}
+.play-tools label{margin:0;display:flex;align-items:center;gap:5px;font-size:12px}
+#playLeave{margin-left:auto}#playInfo{font-size:12px;margin:4px 0;line-height:1.3}
+#layoutHelp{display:block;margin-top:6px;font-size:11px}
+body.landscape-playing{overflow:hidden;overscroll-behavior:none}
+body.landscape-playing #play{position:fixed;inset:0;z-index:10;margin:0;border:0;border-radius:0;background:#10141c;display:flex;flex-direction:column;max-width:none;width:100%;height:100vh;height:100dvh;box-sizing:border-box;padding:max(6px,env(safe-area-inset-top)) max(8px,env(safe-area-inset-right)) max(5px,env(safe-area-inset-bottom)) max(8px,env(safe-area-inset-left));--key:clamp(22px,min(10vw,13dvh),52px);gap:4px}
+body.landscape-playing #stage{flex:1;min-height:0;grid-template-columns:minmax(0,calc(3 * var(--key) + 4px)) minmax(0,1fr) minmax(0,calc(3 * var(--key) + 4px));grid-template-areas:"left screen right";gap:6px;align-items:stretch}
+body.landscape-playing #screenHolder{overflow:hidden}
+body.landscape-playing #screen{aspect-ratio:8/3;max-width:100%;max-height:100%;margin:0;object-fit:contain}
+body.landscape-playing .control-side{gap:5px}
+body.landscape-playing .control-side .small-control{padding:5px 2px;font-size:11px}
+body.landscape-playing .cross button,body.landscape-playing .face button{font-size:clamp(12px,5dvh,19px)}
+body.landscape-playing .play-tools{flex:none;margin:0;gap:5px;flex-wrap:wrap}
+body.landscape-playing .play-tools label{font-size:11px}
+body.landscape-playing .play-tools select,body.landscape-playing .play-tools button{padding:5px;font-size:11px}
+body.landscape-playing #playInfo{margin:0;font-size:11px}
+body.landscape-playing #stats{margin:0;font-size:10px;line-height:1.3;white-space:normal;flex:none}
+body.landscape-playing #layoutHelp{display:none}
+@media(max-height:330px){body.landscape-playing #playInfo{display:none}}
 </style></head><body><main>
 <a href="../">← DS Library</a><h1>Online multiplayer</h1><p>Private rooms</p>
 <p id="status" role="status" aria-live="polite">Connecting to Firebase…</p>
 <section id="setup"><label for="game">Host a game from your library</label><select id="game"><option value="">Choose a game</option></select><label for="file">Or select your own DS game</label><input id="file" type="file" accept=".nds"><button id="host" class="primary" disabled>Create private room</button><small>The cloud runs both consoles. Your selected game file is uploaded to your private session and deleted when the room ends. Only use a game you own.</small><hr style="border:0;border-top:1px solid #34415a;margin:18px 0"><label for="joinCode">Private invite link</label><input id="joinCode" placeholder="Paste the full invite link" autocomplete="off"><button id="join" disabled>Join room</button></section>
 <section id="room" hidden><label for="roomLink">Private invite link — share only with your player</label><input id="roomLink" readonly><button id="copy">Copy invite</button><button id="leave">Leave room</button></section>
-<section id="play" hidden><canvas id="screen" width="256" height="384" aria-label="Your DS screens"></canvas><div id="pad"><div class="shoulders"><button data-bit="10">L</button><button data-bit="11">R</button></div><div class="controls"><div class="cross"><button class="up" data-bit="4">↑</button><button class="left" data-bit="6">←</button><button class="right" data-bit="7">→</button><button class="down" data-bit="5">↓</button></div><div class="face"><button class="x" data-bit="9">X</button><button class="y" data-bit="1">Y</button><button class="a" data-bit="8">A</button><button class="b" data-bit="0">B</button></div></div><div class="start"><button data-bit="2">SELECT</button><button data-bit="3">START</button></div></div><label for="videoSpeed">Video speed</label><select id="videoSpeed"><option value="auto">Automatic (recommended)</option><option value="60">60 FPS target</option><option value="30">30 FPS stable</option></select><p id="stats">Waiting for cloud emulator…</p><small>Keyboard: arrows, X/A, Z/B, A/X, S/Y, Q/L, W/R, Enter/Start, Shift/Select. Touch the lower screen. Both players have their own controls.</small></section>
-</main><script type="module" src="main.js?v=adaptive-latency-1"></script><script>setTimeout(()=>{const s=document.getElementById("status");if(s.textContent==="Connecting to Firebase…")s.textContent="Could not load Firebase. Check your internet and refresh.";},20000);</script></body></html>
+<section id="play" hidden>
+<div class="play-tools">
+<label for="layoutMode">Layout <select id="layoutMode"><option value="auto">Auto</option><option value="portrait">Portrait</option><option value="landscape">Landscape</option></select></label>
+<label for="videoSpeed">Video <select id="videoSpeed"><option value="auto">Auto (recommended)</option><option value="60">60 FPS</option><option value="30">30 FPS</option></select></label>
+<button id="playInvite" type="button" hidden>Copy invite</button><button id="playLeave" type="button">Leave</button>
+</div>
+<p id="playInfo" aria-live="off"></p>
+<div id="stage">
+<div id="screenHolder"><canvas id="screen" width="256" height="384" aria-label="Your DS screens"></canvas></div>
+<div class="control-side left-pad"><button class="small-control" data-bit="10">L</button><div class="cross"><button class="up" data-bit="4">↑</button><button class="left" data-bit="6">←</button><button class="right" data-bit="7">→</button><button class="down" data-bit="5">↓</button></div><button class="small-control" data-bit="2">SELECT</button></div>
+<div class="control-side right-pad"><button class="small-control" data-bit="11">R</button><div class="face"><button class="x" data-bit="9">X</button><button class="y" data-bit="1">Y</button><button class="a" data-bit="8">A</button><button class="b" data-bit="0">B</button></div><button class="small-control" data-bit="3">START</button></div>
+</div>
+<p id="stats">Waiting for cloud emulator…</p><small id="layoutHelp">Keyboard: arrows, X/A, Z/B, A/X, S/Y, Q/L, W/R, Enter/Start, Shift/Select. Touch the lower screen (right screen in landscape).</small>
+</section>
+</main><script type="module" src="main.js?v=controls-landscape-1"></script><script>setTimeout(()=>{const s=document.getElementById("status");if(s.textContent==="Connecting to Firebase…")s.textContent="Could not load Firebase. Check your internet and refresh.";},20000);</script></body></html>

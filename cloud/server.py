@@ -54,7 +54,7 @@ class Session:
         self.invite=secrets.token_urlsafe(24);self.keys=[secrets.token_urlsafe(32),secrets.token_urlsafe(32)]
         self.size=size;self.received=0
         self.directory=Path(tempfile.mkdtemp(prefix="ds-room-"));self.rom=self.directory/"game.nds";self.rom.touch()
-        self.created=time.monotonic();self.seen=[self.created,None];self.last_frame=[0.,0.];self.last_input=[0.,0.]
+        self.created=time.monotonic();self.seen=[self.created,None];self.last_frame=[0.,0.];self.last_input=[0.,0.];self.last_input_seq=[-1,-1]
         self.room=None;self.processes=[];self.stop_event=None;self.mutex=threading.RLock();self.closed=False
     def start(self):
         if self.room:return
@@ -73,7 +73,7 @@ class Session:
     def release_guest(self):
         # Called with mutex held. Keep Player 1 and both running consoles alive.
         self.guest=None;self.seen[1]=None;self.keys[1]=secrets.token_urlsafe(32)
-        self.last_frame[1]=0.;self.last_input[1]=0.
+        self.last_frame[1]=0.;self.last_input[1]=0.;self.last_input_seq[1]=-1
         if self.room:
             self.room.select_stream(1,0)
             with self.room.states[1].get_lock():self.room.states[1][:]=[0,0,0,0,0]
@@ -238,21 +238,62 @@ def apply_input(s,i,d,token):
     if not isinstance(d,dict):raise HTTPException(400,"Expected JSON input")
     mask,x,y,touch=d.get("mask"),d.get("x"),d.get("y"),d.get("touch")
     if not all(type(v) is int for v in (mask,x,y)) or not 0<=mask<=4095 or abs(x)>32767 or abs(y)>32767 or type(touch) is not bool:raise HTTPException(400,"Invalid input")
+    seq=d.get("seq")
+    if seq is not None and (type(seq) is not int or not 0<=seq<=2**53-1):raise HTTPException(400,"Invalid input sequence")
     now=time.monotonic()
     with s.mutex:
         if s.closed or not equal(token,s.keys[i]) or (i==1 and not s.guest):raise HTTPException(403,"Private player key not accepted")
         if not s.room:raise HTTPException(409,"Game not started")
+        # Ordered snapshots prevent old HTTP/stream inputs overriding a newer control message.
+        if seq is None:
+            if s.last_input_seq[i]>=0:return False
+        elif seq<=s.last_input_seq[i]:return False
+        else:s.last_input_seq[i]=seq
         with s.room.states[i].get_lock():
             state=s.room.states[i];values=[mask,x,y,int(touch)]
             # Never discard a quick release or other changed button state.
-            if now-s.last_input[i]<.008 and list(state[:4])==values:return
+            if now-s.last_input[i]<.008 and list(state[:4])==values:return True
             s.last_input[i]=now;state[:]=values+[int(now*1000)]
+        return True
 
 @app.post("/api/rooms/{code}/input")
 async def input_state(code:str,req:Request):
     token=auth_header(req);s,i=player_token(code,token)
     d=await body_json(req,512);apply_input(s,i,d,token)
     return Response(status_code=204)
+
+@app.websocket("/api/rooms/{code}/controls")
+async def controls(ws:WebSocket,code:str):
+    """Independent, authenticated low-volume controller channel."""
+    if ws.headers.get("origin")!=ORIGIN:
+        await ws.close(code=1008);return
+    await ws.accept()
+    try:
+        raw=await asyncio.wait_for(ws.receive_text(),timeout=5)
+        if len(raw)>256:raise ValueError("Authentication message too large")
+        data=json.loads(raw);token=data.get("key") if isinstance(data,dict) else None
+        if not isinstance(token,str) or len(token)>128:raise ValueError("Invalid key")
+        sess,i=player_token(code,token)
+        if not sess.room:raise ValueError("Game not started")
+        await ws.send_json({"ready":True})
+        window_start=time.monotonic();messages=0
+        while True:
+            raw=await asyncio.wait_for(ws.receive_text(),timeout=15)
+            if len(raw)>512:raise ValueError("Input message too large")
+            now=time.monotonic()
+            if now-window_start>=1:window_start=now;messages=0
+            messages+=1
+            if messages>240:raise ValueError("Input message rate too high")
+            d=json.loads(raw)
+            session,index=player_token(code,token)
+            if session.stop_event.is_set():break
+            if apply_input(session,index,d,token) and d.get("seq") is not None:
+                await asyncio.wait_for(ws.send_json({"ack":d["seq"]}),timeout=2)
+    except (WebSocketDisconnect,HTTPException,ValueError,TypeError,KeyError,RuntimeError,asyncio.TimeoutError):
+        pass
+    finally:
+        try:await ws.close()
+        except (RuntimeError,WebSocketDisconnect):pass
 
 @app.websocket("/api/rooms/{code}/stream")
 async def stream(ws:WebSocket,code:str):

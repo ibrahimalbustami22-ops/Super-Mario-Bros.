@@ -117,6 +117,29 @@ def main():
             sess.last_input[0]=time.monotonic()
             server.apply_input(sess,0,{'mask':0,'x':0,'y':0,'touch':False},info['key'])
             assert sess.room.states[0][0]==0
+            # Dedicated controller socket works independently from video, and rejects stale fallback messages.
+            with c.websocket_connect(base+"/controls",headers={"origin":server.ORIGIN}) as ctrl, c.websocket_connect(base+"/controls",headers={"origin":server.ORIGIN}) as ctrl2:
+                ctrl.send_json({"key":info["key"]});assert ctrl.receive_json()=={"ready":True}
+                ctrl2.send_json({"key":g.json()["key"]});assert ctrl2.receive_json()=={"ready":True}
+                press={"mask":256,"x":0,"y":0,"touch":False,"seq":10}
+                release={**press,"mask":0,"seq":11}
+                ctrl.send_json(press);assert ctrl.receive_json()=={"ack":10}
+                assert sess.room.states[0][0]==256
+                ctrl2.send_json({**press,"mask":2});assert ctrl2.receive_json()=={"ack":10}
+                assert sess.room.states[1][0]==2 and sess.room.states[0][0]==256
+                ctrl.send_json(release);assert ctrl.receive_json()=={"ack":11}
+                assert sess.room.states[0][0]==0
+                assert c.post(base+"/input",headers=host,json=press).status_code==204
+                assert sess.room.states[0][0]==0
+                assert c.post(base+"/input",headers=host,json={**press,"seq":12}).status_code==204
+                assert sess.room.states[0][0]==256
+                ctrl.send_json({**release,"seq":13});assert ctrl.receive_json()=={"ack":13}
+                assert sess.room.states[0][0]==0 and sess.room.states[1][0]==2
+            with c.websocket_connect(base+"/controls",headers={"origin":server.ORIGIN}) as ctrl:
+                ctrl.send_json({"key":"wrong"});assert ctrl.receive()["type"]=="websocket.close"
+            try:
+                with c.websocket_connect(base+"/controls",headers={"origin":"https://wrong.invalid"}):raise AssertionError("Control origin check failed")
+            except WebSocketDisconnect:pass
             assert c.get(base+"/status",headers=guest).json()["player"]==2
             assert c.delete(base,headers=guest).status_code==204
             assert folder.exists() and not c.get(base+"/status",headers=host).json()["guest"]
@@ -126,6 +149,7 @@ def main():
             assert next_guest.status_code==200,next_guest.text
             guest2=hdr(next_guest.json()["key"])
             assert guest2!=guest
+            assert sess.last_input_seq[1]==-1
             with sess.mutex:sess.seen[1]=time.monotonic()-server.GUEST_IDLE-1
             server.sweep()
             assert c.get(base+"/status",headers=guest2).status_code==403
@@ -134,5 +158,5 @@ def main():
             assert c.delete(base,headers=host).status_code==204
             assert not folder.exists() and not server.rooms
             assert c.get(base+"/status",headers=host).status_code==404
-    print("PASS: shared-memory mailbox, H.264/JPEG stream, real codec decode, target FPS, RTT ping, keyframe recovery, immediate input release, auth and cleanup.")
+    print("PASS: shared-memory mailbox, H.264/JPEG stream, real codec decode, target FPS, RTT ping, keyframe recovery, immediate input release, independent controller sockets, input ordering, auth and cleanup.")
 if __name__=="__main__":main()

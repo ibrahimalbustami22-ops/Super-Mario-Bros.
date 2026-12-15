@@ -2,7 +2,7 @@ import {initializeApp} from 'https://www.gstatic.com/firebasejs/11.10.0/firebase
 import {initializeAuth,inMemoryPersistence,signInAnonymously} from 'https://www.gstatic.com/firebasejs/11.10.0/firebase-auth.js';
 import {CLOUD_URL} from './config.js?v=joinfix-1';
 const $=id=>document.getElementById(id);
-const status=text=>{$('status').textContent=text;};
+const status=text=>{$('status').textContent=text;$('playInfo').textContent=text;};
 const config={apiKey:'AIzaSyAjJBrkf-o5lhCZZDRLnLKEVdmDx9N94wo',authDomain:'nintendo-ds-online.firebaseapp.com',databaseURL:'https://nintendo-ds-online-default-rtdb.firebaseio.com',projectId:'nintendo-ds-online',appId:'1:157232469508:web:e4c600db85e7d504254751'};
 // Private invite = opaque room ID plus server-generated secret. The server verifies both.
 function parseInvite(value){const match=String(value).trim().match(/(?:#room=|^)([a-f0-9]{32})\.([A-Za-z0-9_-]{32})$/i);return match?{code:match[1].toLowerCase(),secret:match[2]}:null;}
@@ -11,6 +11,9 @@ let cloudReady=false;
 try{const u=new URL(cloud);cloudReady=u.protocol==='https:'&&u.pathname==='/'&&!u.username&&!u.password&&!u.search&&!u.hash;}catch{}
 let user,library,games=[],file=null,role=null,key='',code='',busy=false,version=0,inputBusy=false,dirty=true,lastInput='',lastFrame=0;
 let selection=0;const canvas=$('screen'),ctx=canvas.getContext('2d',{alpha:false});ctx.imageSmoothingEnabled=false;
+let wideLayout=false;
+let controlSocket=null,controlReady=false,controlLatency=null,inputSequence=0;
+const inputTimes=new Map();
 let keyboard=0,pad=0,pointers=new Map(),touchId=null,x=0,y=0,touch=false;
 let streamSocket=null,streamDecoder=null,streamReady=false,streamMode='connecting',streamFrames=0,streamSample=0;
 let pendingDisplay=null,displayRAF=0,streamTarget=60,pendingRate=0,rateSentAt=0,streamStarted=0,pingMs=null,videoAverage=null,slowSamples=0,goodSamples=0,retried60=false,lastKeyRequest=0;
@@ -40,10 +43,10 @@ const endpoint=(suffix='')=>'/api/rooms/'+code+suffix;
 const active=t=>{if(t!==version)throw Error('Room closed');};
 function display(){
   $('setup').hidden=true;$('room').hidden=false;$('copy').disabled=true;$('roomLink').value='';
-  $('play').hidden=true;$('stats').textContent='Starting cloud emulator…';resetControls();
+  $('play').hidden=true;$('stats').textContent='Starting cloud emulator…';resetControls();applyLayout();
 }
 function play(t){
-  active(t);busy=false;$('play').hidden=false;update();lastFrame=0;streamFrames=0;streamSample=Date.now();openStream(t);poll(t);sendInput(true);
+  active(t);busy=false;inputSequence=0;inputBusy=false;$('play').hidden=false;$('playInvite').hidden=role!=='host';update();applyLayout();lastFrame=0;streamFrames=0;streamSample=Date.now();openControls(t);openStream(t);poll(t);
 }
 async function host(){
   if($('host').disabled)return;
@@ -80,12 +83,43 @@ async function join(){
 }
 async function end(message='Left room.'){
   const oldKey=key,oldCode=code;
-  version++;closeStream();role=null;key='';code='';busy=false;
-  resetControls();$('play').hidden=true;$('room').hidden=true;$('setup').hidden=false;status(message);update();
+  version++;closeControls();closeStream();role=null;key='';code='';busy=false;inputBusy=false;
+  resetControls();$('play').hidden=true;applyLayout();$('room').hidden=true;$('setup').hidden=false;status(message);update();
   if(oldKey&&oldCode){try{await fetch(cloud+'/api/rooms/'+oldCode,{method:'DELETE',headers:{Authorization:'Bearer '+oldKey},cache:'no-store',referrerPolicy:'no-referrer'});}catch{}}
 }
-$('host').onclick=host;$('join').onclick=join;$('leave').onclick=()=>end();
+$('host').onclick=host;$('join').onclick=join;$('leave').onclick=()=>end();$('playLeave').onclick=()=>end();
 $('copy').onclick=async()=>{try{await navigator.clipboard.writeText($('roomLink').value);status('Invite copied.');}catch{$('roomLink').select();status('Copy the selected invite.');}};
+$('playInvite').onclick=()=>$('copy').click();
+const landscapeQuery=matchMedia('(orientation: landscape)');
+const touchQuery=matchMedia('(pointer: coarse)');
+try{const pref=localStorage.getItem('ds-cloud-layout');if(['auto','portrait','landscape'].includes(pref))$('layoutMode').value=pref;}catch{}
+function fitScreen(){
+  if(!wideLayout){canvas.style.width='';canvas.style.height='';return;}
+  const holder=$('screenHolder'),scale=Math.min(holder.clientWidth/canvas.width,holder.clientHeight/canvas.height);
+  if(scale>0){canvas.style.width=Math.floor(canvas.width*scale)+'px';canvas.style.height=Math.floor(canvas.height*scale)+'px';}
+}
+function applyLayout(){
+  const mode=$('layoutMode').value;
+  const wide=!$('play').hidden&&(mode==='landscape'||(mode==='auto'&&landscapeQuery.matches&&(touchQuery.matches||window.innerHeight<650)));
+  document.body.classList.toggle('landscape-playing',wide);
+  if(wide!==wideLayout){
+    // Coordinates remain canonical top/bottom for melonDS even when the screen moves.
+    if(touchId!==null){const id=touchId;touchId=null;touch=false;try{canvas.releasePointerCapture(id);}catch{}changed();}
+    wideLayout=wide;canvas.width=wide?512:256;canvas.height=wide?192:384;ctx.imageSmoothingEnabled=false;
+  }
+  fitScreen();requestAnimationFrame(fitScreen);
+}
+$('layoutMode').onchange=()=>{try{localStorage.setItem('ds-cloud-layout',$('layoutMode').value);}catch{}applyLayout();};
+window.addEventListener('resize',applyLayout);
+landscapeQuery.addEventListener?.('change',applyLayout);
+if(typeof ResizeObserver==='function')new ResizeObserver(fitScreen).observe($('screenHolder'));
+function drawDSFrame(source){
+  if(!wideLayout){ctx.drawImage(source,0,0,256,384);return;}
+  const w=source.displayWidth||source.videoWidth||source.naturalWidth||source.width;
+  const h=source.displayHeight||source.videoHeight||source.naturalHeight||source.height;
+  ctx.drawImage(source,0,0,w,h/2,0,0,256,192);
+  ctx.drawImage(source,0,h/2,w,h/2,256,0,256,192);
+}
 function clearDisplay(){if(displayRAF)cancelAnimationFrame(displayRAF);displayRAF=0;if(pendingDisplay){try{pendingDisplay.close();}catch{}pendingDisplay=null;}}
 function closeStream(){
   const old=streamSocket,decoder=streamDecoder;streamSocket=null;streamDecoder=null;streamReady=false;clearDisplay();
@@ -96,10 +130,10 @@ async function renderFrame(blob,t){
   if(t!==version)return;
   if(typeof createImageBitmap==='function'){
     const bmp=await createImageBitmap(blob);
-    try{if(t===version){ctx.drawImage(bmp,0,0,256,384);lastFrame=Date.now();streamFrames++;}}finally{bmp.close();}
+    try{if(t===version){drawDSFrame(bmp);lastFrame=Date.now();streamFrames++;}}finally{bmp.close();}
   }else{
     const url=URL.createObjectURL(blob);
-    try{const img=new Image();img.src=url;await img.decode();if(t===version){ctx.drawImage(img,0,0,256,384);lastFrame=Date.now();streamFrames++;}}finally{URL.revokeObjectURL(url);}
+    try{const img=new Image();img.src=url;await img.decode();if(t===version){drawDSFrame(img);lastFrame=Date.now();streamFrames++;}}finally{URL.revokeObjectURL(url);}
   }
 }
 function streamControl(message){
@@ -153,7 +187,7 @@ async function openStream(t,preferH264=true){
         if(pendingDisplay)pendingDisplay.close();pendingDisplay=frame;
         if(!displayRAF)displayRAF=requestAnimationFrame(()=>{
           displayRAF=0;const latest=pendingDisplay;pendingDisplay=null;if(!latest)return;
-          try{if(t===version&&streamSocket===ws){ctx.drawImage(latest,0,0,256,384);lastFrame=Date.now();streamFrames++;}}finally{latest.close();}
+          try{if(t===version&&streamSocket===ws){drawDSFrame(latest);lastFrame=Date.now();streamFrames++;}}finally{latest.close();}
         });
       },
       error:()=>jpegFallback()
@@ -221,35 +255,84 @@ async function poll(t){
     const elapsed=(Date.now()-streamSample)/1000,displayFps=elapsed>0?Math.round(streamFrames/elapsed):0;streamFrames=0;streamSample=Date.now();
     if(streamReady)streamControl({type:'ping',id:Math.round(performance.now())});
     if(s.event==='stats'&&p.event==='stats')adaptiveRate(displayFps,s.fps,p.fps);
-    $('stats').textContent='Your console: '+(s.fps??'—')+' FPS · Other console: '+(p.fps??'—')+' FPS · Video: '+displayFps+' FPS ('+streamMode+(streamMode.startsWith('H.264')?', target '+streamTarget:'')+')'+(pingMs!==null?' · Ping: '+pingMs+' ms':'')+'\nDS packets sent / received: '+(s.sent??0)+' / '+(s.received??0)+(lastFrame&&Date.now()-lastFrame>1500?'\nVideo delayed — check internet connection.':'');
+    $('stats').textContent='Your console: '+(s.fps??'—')+' FPS · Other console: '+(p.fps??'—')+' FPS · Video: '+displayFps+' FPS ('+streamMode+(streamMode.startsWith('H.264')?', target '+streamTarget:'')+')'+(pingMs!==null?' · Ping: '+pingMs+' ms':'')+' · '+(controlReady?(controlLatency===null?'Controls connected':'Control RTT: '+controlLatency+' ms'):(streamReady?'Controls: video socket':'Controls: HTTP fallback'))+'\nDS packets sent / received: '+(s.sent??0)+' / '+(s.received??0)+(lastFrame&&Date.now()-lastFrame>1500?'\nVideo delayed — check internet connection.':'');
   }catch(e){if(t!==version)return;if(e.status===404||e.status===403){end('Room expired or cloud restarted.');return;}status('Cloud connection interrupted. Retrying…');}
   if(t===version)setTimeout(()=>poll(t),1000);
 }
 function controlsMask(){let mask=keyboard|pad;for(const n of pointers.values())mask|=1<<n;return mask&4095;}
 function resetControls(){keyboard=pad=0;pointers.clear();touchId=null;touch=false;dirty=true;lastInput='';document.querySelectorAll('.active').forEach(b=>b.classList.remove('active'));}
+function closeControls(){
+  const ws=controlSocket;controlSocket=null;controlReady=false;controlLatency=null;inputTimes.clear();
+  if(ws){try{ws.close();}catch{}}
+}
+function openControls(t,attempt=0){
+  if(t!==version||!key||!role)return;
+  closeControls();
+  let ws,timer,failed=false;
+  function failure(){
+    if(failed||t!==version||controlSocket!==ws)return;
+    failed=true;clearTimeout(timer);closeControls();sendInput(true);
+    if(attempt<2)setTimeout(()=>{if(t===version&&!controlSocket)openControls(t,attempt+1);},1000*(attempt+1));
+  }
+  try{
+    const url=new URL(cloud+endpoint('/controls'));url.protocol='wss:';
+    ws=new WebSocket(url);controlSocket=ws;
+    timer=setTimeout(failure,3500);
+    ws.onopen=()=>{if(t===version&&controlSocket===ws)ws.send(JSON.stringify({key}));};
+    ws.onmessage=e=>{
+      if(t!==version||controlSocket!==ws||typeof e.data!=='string')return;
+      let msg;try{msg=JSON.parse(e.data);}catch{return;}
+      if(msg.ready===true){clearTimeout(timer);controlReady=true;sendInput(true);return;}
+      if(Number.isSafeInteger(msg.ack)&&inputTimes.has(msg.ack)){
+        const ms=Math.max(0,Math.round(performance.now()-inputTimes.get(msg.ack)));
+        controlLatency=controlLatency===null?ms:Math.round(.35*ms+.65*controlLatency);
+        for(const seq of inputTimes.keys()){if(seq<=msg.ack)inputTimes.delete(seq);}
+      }
+    };
+    ws.onerror=failure;ws.onclose=failure;
+  }catch{if(!ws){controlSocket=null;sendInput(true);}else failure();}
+}
 async function sendInput(force=false){
-  if(!key||!role||busy||inputBusy)return;
-  const t=version,s=JSON.stringify({mask:controlsMask(),x,y,touch});
-  if(!force&&!dirty&&lastInput===s)return;
-  if(streamReady&&streamSocket?.readyState===WebSocket.OPEN){try{if(streamSocket.bufferedAmount<4096){streamSocket.send(s);dirty=false;lastInput=s;}return;}catch{}}
-  dirty=false;lastInput=s;inputBusy=true;
-  try{await api(endpoint('/input'),{method:'POST',headers:{'Content-Type':'application/json'},body:s});}catch{dirty=true;}finally{inputBusy=false;if(dirty&&t===version)setTimeout(()=>sendInput(),20);}
+  if(!key||!role||busy)return;
+  const t=version,state={mask:controlsMask(),x,y,touch},snapshot=JSON.stringify(state);
+  if(!force&&!dirty&&lastInput===snapshot)return;
+  const ws=controlReady&&controlSocket?.readyState===WebSocket.OPEN?controlSocket:streamReady&&streamSocket?.readyState===WebSocket.OPEN?streamSocket:null;
+  if(ws&&ws.bufferedAmount<4096){
+    const seq=++inputSequence;
+    try{
+      ws.send(JSON.stringify({...state,seq}));
+      if(ws===controlSocket){
+        inputTimes.set(seq,performance.now());
+        if(inputTimes.size>40)inputTimes.delete(inputTimes.keys().next().value);
+      }
+      dirty=false;lastInput=snapshot;return;
+    }catch{}
+  }else if(ws){dirty=true;return;}
+  if(inputBusy){dirty=true;return;}
+  dirty=false;lastInput=snapshot;inputBusy=true;
+  try{await api(endpoint('/input'),json({...state,seq:++inputSequence}));}catch{if(t===version)dirty=true;}finally{if(t===version){inputBusy=false;if(dirty)setTimeout(()=>{if(t===version)sendInput();},20);}}
 }
 function changed(){dirty=true;sendInput();}
 const kb={ArrowUp:4,ArrowDown:5,ArrowLeft:6,ArrowRight:7,KeyX:8,KeyZ:0,KeyA:9,KeyS:1,KeyQ:10,KeyW:11,Enter:3,ShiftLeft:2,ShiftRight:2};
-window.addEventListener('keydown',e=>{if(!role||busy||!(e.code in kb)||e.target.matches('input,select,textarea'))return;e.preventDefault();keyboard|=1<<kb[e.code];changed();});
+window.addEventListener('keydown',e=>{if(!role||busy||!(e.code in kb)||e.target.matches('input,select,textarea'))return;e.preventDefault();if(e.repeat)return;keyboard|=1<<kb[e.code];changed();});
 window.addEventListener('keyup',e=>{if(e.code in kb){keyboard&=~(1<<kb[e.code]);if(role){e.preventDefault();changed();}}});
 for(const b of document.querySelectorAll('[data-bit]')){
-  b.addEventListener('pointerdown',e=>{e.preventDefault();b.setPointerCapture(e.pointerId);pointers.set(e.pointerId,+b.dataset.bit);b.classList.add('active');changed();});
-  for(const name of ['pointerup','pointercancel','lostpointercapture'])b.addEventListener(name,e=>{pointers.delete(e.pointerId);if(![...pointers.values()].includes(+b.dataset.bit))b.classList.remove('active');changed();});
+  b.addEventListener('pointerdown',e=>{e.preventDefault();pointers.set(e.pointerId,+b.dataset.bit);changed();try{b.setPointerCapture(e.pointerId);}catch{}b.classList.add('active');});
+  for(const name of ['pointerup','pointercancel','lostpointercapture'])b.addEventListener(name,e=>{if(!pointers.delete(e.pointerId))return;changed();if(![...pointers.values()].includes(+b.dataset.bit))b.classList.remove('active');});
 }
-function touchPoint(e){const r=canvas.getBoundingClientRect(),fx=(e.clientX-r.left)/r.width,fy=(e.clientY-r.top)/r.height;x=Math.round(Math.max(-1,Math.min(1,fx*2-1))*32767);y=Math.round(Math.max(-1,Math.min(1,fy*2-1))*32767);touch=fy>=.5&&fy<=1&&fx>=0&&fx<=1;changed();}
+function touchPoint(e){
+  const r=canvas.getBoundingClientRect();if(!r.width||!r.height)return;
+  let fx=(e.clientX-r.left)/r.width,fy=(e.clientY-r.top)/r.height;
+  if(wideLayout){touch=fx>=.5&&fx<=1&&fy>=0&&fy<=1;fx=2*(fx-.5);fy=.5+fy*.5;}
+  else touch=fy>=.5&&fy<=1&&fx>=0&&fx<=1;
+  x=Math.round(Math.max(-1,Math.min(1,fx*2-1))*32767);y=Math.round(Math.max(-1,Math.min(1,fy*2-1))*32767);changed();
+}
 canvas.addEventListener('pointerdown',e=>{if(touchId!==null)return;e.preventDefault();touchId=e.pointerId;canvas.setPointerCapture(touchId);touchPoint(e);});
 canvas.addEventListener('pointermove',e=>{if(e.pointerId===touchId)touchPoint(e);});
 for(const n of ['pointerup','pointercancel','lostpointercapture'])canvas.addEventListener(n,e=>{if(e.pointerId!==touchId)return;touchId=null;touch=false;changed();});
 window.addEventListener('blur',()=>{resetControls();changed();});document.addEventListener('visibilitychange',()=>{if(document.hidden){resetControls();changed();}});
 function gamepad(){let m=0;try{const g=[...(navigator.getGamepads?.()||[])].find(p=>p?.connected&&p.mapping==='standard');if(g&&!document.hidden){const map={0:0,1:8,2:1,3:9,4:10,5:11,8:2,9:3,12:4,13:5,14:6,15:7};for(const [b,bit] of Object.entries(map))if(g.buttons[b]?.pressed)m|=1<<bit;if(g.axes[0]<-.45)m|=1<<6;if(g.axes[0]>.45)m|=1<<7;if(g.axes[1]<-.45)m|=1<<4;if(g.axes[1]>.45)m|=1<<5;}}catch{}if(m!==pad){pad=m;changed();}requestAnimationFrame(gamepad);}
-requestAnimationFrame(gamepad);setInterval(()=>sendInput(true),100);
+requestAnimationFrame(gamepad);setInterval(()=>sendInput(true),50);
 const invite=parseInvite(location.hash);if(invite)$('joinCode').value=invite.code+'.'+invite.secret;
 try{
   await readLibrary();const app=initializeApp(config);const auth=initializeAuth(app,{persistence:inMemoryPersistence});user=(await signInAnonymously(auth)).user;

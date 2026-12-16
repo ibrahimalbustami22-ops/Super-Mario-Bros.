@@ -10,7 +10,7 @@ const cloud=CLOUD_URL.trim().replace(/\/+$/,'');
 let cloudReady=false;
 try{const u=new URL(cloud);cloudReady=u.protocol==='https:'&&u.pathname==='/'&&!u.username&&!u.password&&!u.search&&!u.hash;}catch{}
 let authInstance,authPending;let user,library,games=[],file=null,role=null,key='',code='',busy=false,version=0,inputBusy=false,dirty=true,lastInput='',lastFrame=0;
-let selection=0;const canvas=$('screen'),ctx=canvas.getContext('2d',{alpha:false});ctx.imageSmoothingEnabled=false;
+let selection=0;const canvas=$('screen'),ctx=canvas.getContext('2d',{alpha:false,desynchronized:true});ctx.imageSmoothingEnabled=false;
 const backing=document.createElement('canvas');backing.width=256;backing.height=384;
 const backingCtx=backing.getContext('2d',{alpha:false});backingCtx.imageSmoothingEnabled=false;
 let wideLayout=false,immersive=false,nativeFullscreen=false,roomMode='cartridge',roomCapacity=2;
@@ -20,7 +20,8 @@ const SYSTEM_FILES=[['bios7','bios7.bin',[16384]],['bios9','bios9.bin',[4096]],[
 let lastInputAt=0,inputRetry=0,inputRAF=0,urgentDirty=false,lastHttpEdge=0,lastControlProbe=0;
 let inputRevision=0,lastEdgeMask=0,lastEdgeTouch=false;const releaseTimers=new Set();const contacts=new Map(),keysDown=new Set();
 let controlSocket=null,controlReady=false,controlLatency=null,inputSequence=0;
-const inputTimes=new Map();
+const inputTimes=new Map(),pressTimes=new Map();
+let lastSentMask=0,lastSentTouch=false,pressFrameMs=null,pressFrameAt=0,coreWaitMs=null,serverFrameMs=null,decodeMs=null;
 let keyboard=0,pad=0,pointers=new Map(),touchId=null,x=0,y=0,touch=false;
 let streamSocket=null,streamDecoder=null,streamReady=false,streamMode='connecting',streamFrames=0,streamSample=0;
 let pendingDisplay=null,displayRAF=0,streamTarget=60,pendingRate=0,rateSentAt=0,streamStarted=0,pingMs=null,videoAverage=null,minimumPing=null,slowSamples=0,goodSamples=0,retried60=false,lastKeyRequest=0,lastRateChange=0,lastVideoAck=null;
@@ -94,7 +95,7 @@ function display(){
   $('play').hidden=true;$('stats').textContent='Starting cloud emulator…';resetControls();applyLayout();
 }
 function play(t){
-  active(t);busy=false;inputSequence=0;inputBusy=false;lastInputAt=0;$('play').hidden=false;$('playInvite').hidden=role!=='host'||roomCapacity<2;if(roomCapacity===1)$('room').hidden=true;update();applyLayout();backingCtx.fillStyle='#000';backingCtx.fillRect(0,0,256,384);paintDisplay();lastFrame=0;streamFrames=0;streamSample=Date.now();openControls(t);openStream(t);void checkBackend();audioAttempts=0;audioUnavailable=false;void unlockAudio();poll(t);
+  active(t);busy=false;inputSequence=0;pressTimes.clear();lastSentMask=0;lastSentTouch=false;pressFrameMs=coreWaitMs=serverFrameMs=decodeMs=null;pressFrameAt=0;inputBusy=false;lastInputAt=0;$('play').hidden=false;$('playInvite').hidden=role!=='host'||roomCapacity<2;if(roomCapacity===1)$('room').hidden=true;update();applyLayout();backingCtx.fillStyle='#000';backingCtx.fillRect(0,0,256,384);paintDisplay();lastFrame=0;streamFrames=0;streamSample=Date.now();openControls(t);openStream(t);void checkBackend();audioAttempts=0;audioUnavailable=false;void unlockAudio();poll(t);
 }
 async function host(){
   if(busy||role)return;
@@ -240,13 +241,14 @@ window.addEventListener('resize',applyLayout);
 window.visualViewport?.addEventListener('resize',applyLayout);
 landscapeQuery.addEventListener?.('change',applyLayout);
 if(typeof ResizeObserver==='function')new ResizeObserver(fitScreen).observe(holder);
-function paintDisplay(){
+function paintDisplay(source=backing){
   // Composite the two halves into ONE visible canvas in a single paint.
-  if(wideLayout){ctx.drawImage(backing,0,0,256,192,0,0,256,192);ctx.drawImage(backing,0,192,256,192,256,0,256,192);}
-  else ctx.drawImage(backing,0,0,256,384);
+  if(wideLayout){ctx.drawImage(source,0,0,256,192,0,0,256,192);ctx.drawImage(source,0,192,256,192,256,0,256,192);}
+  else ctx.drawImage(source,0,0,256,384);
 }
 function drawDSFrame(source){
-  backingCtx.drawImage(source,0,0,256,384);paintDisplay();
+  // Submit the decoded frame directly; avoid a second GPU/canvas copy on every frame.
+  paintDisplay(source);
 }
 function updateSoundUI(){
   const unlocked=audioCtx?.state==='running';
@@ -385,24 +387,42 @@ function targetRate(rate){
   if(streamControl({type:'rate',fps:rate})){pendingRate=rate;rateSentAt=Date.now();}
 }
 function askKeyframe(){if(Date.now()-lastKeyRequest>=250&&streamControl({type:'keyframe'}))lastKeyRequest=Date.now();}
+function readFrameTiming(buffer,offset){
+  const v=new DataView(buffer);return {press:v.getFloat64(offset),core:v.getUint16(offset+8),age:v.getUint16(offset+10),received:performance.now()};
+}
+function observeFrame(meta){
+  if(!meta)return;
+  const now=performance.now();serverFrameMs=meta.age;decodeMs=Math.round(now-meta.received);
+  const at=pressTimes.get(meta.press);
+  if(at!==undefined){
+    const dt=Math.round(now-at);
+    if(dt>=0&&dt<3000){pressFrameMs=pressFrameMs===null?dt:Math.round(.5*dt+.5*pressFrameMs);pressFrameAt=now;coreWaitMs=meta.core;}
+    for(const k of pressTimes.keys())if(k<=meta.press)pressTimes.delete(k);
+  }
+}
 function adaptiveRate(displayFps,emulatorFps,peerFps){
   if(!streamMode.startsWith('H.264')||Date.now()-streamStarted<2500)return;
   const selected=$('videoSpeed').value;
   if(selected==='60'||selected==='30'){targetRate(Number(selected));return;}
   const speed=Math.min(Number(emulatorFps),Number(peerFps));if(!Number.isFinite(speed))return;
   videoAverage=videoAverage===null?displayFps:.35*displayFps+.65*videoAverage;
+  const fresh=performance.now()-pressFrameAt<2500;
+  const excess=fresh&&pressFrameMs!==null&&controlLatency!==null&&pressFrameMs-controlLatency>100;
+  const queued=serverFrameMs!==null&&serverFrameMs>48||decodeMs!==null&&decodeMs>45;
   if(streamTarget===60){
-    slowSamples=(speed<53||videoAverage<39||(minimumPing!==null&&pingMs>minimumPing+85))?slowSamples+1:0;goodSamples=0;
+    slowSamples=(speed<53||videoAverage<39||excess&&queued||(minimumPing!==null&&pingMs>minimumPing+85))?slowSamples+1:0;goodSamples=0;
     if(slowSamples>=3&&Date.now()-lastRateChange>3500)targetRate(30);
   }else{
-    slowSamples=0;goodSamples=(speed>=57&&videoAverage>=26&&(minimumPing===null||pingMs<minimumPing+40))?goodSamples+1:0;
+    slowSamples=0;goodSamples=(speed>=57&&videoAverage>=26&&!queued&&!excess&&(minimumPing===null||pingMs<minimumPing+40))?goodSamples+1:0;
     if(goodSamples>=6&&Date.now()-lastRateChange>12000)targetRate(60);
   }
 }
 $('videoSpeed').onchange=()=>{slowSamples=goodSamples=0;videoAverage=null;retried60=false;const v=$('videoSpeed').value;if(v!=='auto')targetRate(Number(v));else targetRate(60);};
 async function openStream(t,preferH264=true,attempt=0){
   streamMode='connecting';streamReady=false;streamTarget=60;pendingRate=0;streamStarted=Date.now();pingMs=null;minimumPing=null;videoAverage=null;slowSamples=goodSamples=0;retried60=false;lastRateChange=Date.now();
-  let ws,decodeBusy=false,latestJPEG=null,jpegFlow=false,timer=null,fellBack=false,config=null,codecMode='jpeg',waitingKey=true,lastTimestamp=0,firstDecoded=false,flow=false,lastWireSeq=-1;
+  let ws,decodeBusy=false,latestJPEG=null,jpegFlow=false,timer=null,fellBack=false,config=null,codecMode='jpeg',waitingKey=true,lastTimestamp=0,firstDecoded=false,flow=false,lastWireSeq=-1,timingEnabled=false;
+  const decodedMeta=new Map();
+  function ack(seq){if(seq===null||seq===undefined)return;lastVideoAck=lastVideoAck===null?seq:Math.max(seq,lastVideoAck);streamControl({type:'video_ack',seq:lastVideoAck});}
   if(preferH264&&typeof VideoDecoder==='function'&&typeof EncodedVideoChunk==='function'){
     const candidate={codec:'avc1.42C01F',codedWidth:256,codedHeight:384,optimizeForLatency:true,hardwareAcceleration:'prefer-hardware'};
     try{if((await VideoDecoder.isConfigSupported(candidate)).supported)config=candidate;}catch{}
@@ -428,18 +448,18 @@ async function openStream(t,preferH264=true,attempt=0){
         firstDecoded=true;
         // The compositor will present the latest canvas at the next refresh; don't wait
         // for another requestAnimationFrame before submitting this decoded frame.
-        try{drawDSFrame(frame);lastFrame=Date.now();streamFrames++;}catch{jpegFallback();}finally{frame.close();}
+        try{const m=decodedMeta.get(frame.timestamp);decodedMeta.delete(frame.timestamp);drawDSFrame(frame);lastFrame=Date.now();streamFrames++;if(m){observeFrame(m.timing);ack(m.seq);}}catch{jpegFallback();}finally{frame.close();}
       },
       error:()=>jpegFallback()
     });
-    streamDecoder=decoder;decoder.configure(config);waitingKey=true;firstDecoded=false;
+    streamDecoder=decoder;decoder.configure(config);decodedMeta.clear();waitingKey=true;firstDecoded=false;
     setTimeout(()=>{if(!firstDecoded&&codecMode==='h264'&&streamDecoder===decoder)jpegFallback();},5000);
   }
   try{
     const url=new URL(cloud+endpoint('/stream'));url.protocol='wss:';
     ws=new WebSocket(url);streamSocket=ws;ws.binaryType='arraybuffer';
     timer=setTimeout(fallback,5000);
-    ws.onopen=()=>{if(t===version&&streamSocket===ws)ws.send(JSON.stringify({key,codec:config?'h264':'jpeg',flow:1,fresh:1}));};
+    ws.onopen=()=>{if(t===version&&streamSocket===ws)ws.send(JSON.stringify({key,codec:config?'h264':'jpeg',flow:1,fresh:1,timing:1}));};
     ws.onmessage=async event=>{
       if(t!==version||streamSocket!==ws)return;
       if(typeof event.data==='string'){
@@ -448,6 +468,7 @@ async function openStream(t,preferH264=true,attempt=0){
         if(msg.rate===30||msg.rate===60){streamTarget=msg.rate;pendingRate=0;videoAverage=null;slowSamples=goodSamples=0;lastRateChange=Date.now();return;}
         if(msg.ready||msg.codec){
           try{
+            timingEnabled=msg.timing===1;
             if(msg.codec==='h264'){
               codecMode='h264';flow=msg.flow===1;lastWireSeq=-1;startDecoder();streamMode='H.264 / WebSocket';
             }else{
@@ -464,23 +485,30 @@ async function openStream(t,preferH264=true,attempt=0){
       if(codecMode==='h264'){
         const decoder=streamDecoder;if(!decoder||decoder.state!=='configured')return;
         try{
-          const packet=new Uint8Array(event.data),header=flow?5:1;if(packet.length<=header)return;
+          const packet=new Uint8Array(event.data),base=flow?5:1,header=base+(timingEnabled?12:0);if(packet.length<=header)return;
           const keyframe=packet[0]===1;
-          let gap=false;
-          if(flow){const seq=new DataView(event.data).getUint32(1);gap=lastWireSeq>=0&&seq!==lastWireSeq+1;lastWireSeq=seq;lastVideoAck=seq;streamControl({type:'video_ack',seq});}
-          if(decoder.decodeQueueSize>=4||gap){decoder.reset();decoder.configure(config);waitingKey=true;clearDisplay();if(!keyframe)askKeyframe();}
-          if(waitingKey&&!keyframe){askKeyframe();return;}
+          let gap=false,seq=null;
+          if(flow){seq=new DataView(event.data).getUint32(1);gap=lastWireSeq>=0&&seq!==lastWireSeq+1;lastWireSeq=seq;if(!timingEnabled)ack(seq);}
+          const meta=timingEnabled?readFrameTiming(event.data,base):null;
+          if(decoder.decodeQueueSize>=3||gap){decoder.reset();decoder.configure(config);decodedMeta.clear();waitingKey=true;clearDisplay();if(!keyframe)askKeyframe();}
+          if(waitingKey&&!keyframe){ack(seq);askKeyframe();return;}
           waitingKey=false;lastTimestamp=Math.max(lastTimestamp+1,Math.round(performance.now()*1000));
+          if(timingEnabled){decodedMeta.set(lastTimestamp,{timing:meta,seq});if(decodedMeta.size>24)decodedMeta.delete(decodedMeta.keys().next().value);}
           decoder.decode(new EncodedVideoChunk({type:keyframe?'key':'delta',timestamp:lastTimestamp,duration:16667,data:packet.subarray(header)}));
+          // During decoder startup, allow the codec enough packets to produce its first frame.
+          // After that, return video credit only when the canvas has received a decoded frame.
+          if(!firstDecoded)ack(seq);
         }catch{jpegFallback();}
       }else{
         // New servers wrap JPEG frames in a sequence header for bounded in-flight video.
-        if(jpegFlow){if(event.data.byteLength<=4)return;const seq=new DataView(event.data).getUint32(0);lastVideoAck=seq;streamControl({type:'video_ack',seq});latestJPEG=event.data.slice(4);}
-        else latestJPEG=event.data;
+        const base=jpegFlow?4:0,header=base+(timingEnabled?12:0);if(event.data.byteLength<=header)return;
+        const seq=jpegFlow?new DataView(event.data).getUint32(0):null;
+        if(!timingEnabled)ack(seq);
+        latestJPEG={bytes:event.data.slice(header),timing:timingEnabled?readFrameTiming(event.data,base):null,seq};
         if(decodeBusy)return;decodeBusy=true;
         try{while(latestJPEG&&t===version&&streamSocket===ws){
-          const bytes=latestJPEG;latestJPEG=null;
-          try{await renderFrame(new Blob([bytes],{type:'image/jpeg'}),t,ws);}catch{}
+          const packet=latestJPEG;latestJPEG=null;
+          try{await renderFrame(new Blob([packet.bytes],{type:'image/jpeg'}),t,ws);if(t===version&&streamSocket===ws)observeFrame(packet.timing);}catch{}finally{if(t===version&&streamSocket===ws)ack(packet.seq);}
         }}finally{decodeBusy=false;latestJPEG=null;}
       }
     };
@@ -508,7 +536,7 @@ async function poll(t){
     if(streamReady){streamControl({type:'ping',id:Math.round(performance.now())});if(lastVideoAck!==null)streamControl({type:'video_ack',seq:lastVideoAck});}
     const emulatorRates=players.map(p=>Number(p.stats?.fps)).filter(Number.isFinite);
     if(s.event==='stats'&&emulatorRates.length)adaptiveRate(displayFps,s.fps,Math.min(...emulatorRates));
-    $('stats').textContent='Your console: '+(s.fps??'—')+' FPS · Room slowest: '+(emulatorRates.length?Math.min(...emulatorRates):'—')+' FPS · Video: '+displayFps+' FPS ('+streamMode+(streamMode.startsWith('H.264')?', target '+streamTarget:'')+')'+(pingMs!==null?' · Ping: '+pingMs+' ms':'')+' · '+(controlReady?(controlLatency===null?'Controls connected':'Control RTT: '+controlLatency+' ms'):(streamReady?'Controls: video socket':'Controls: HTTP fallback'))+'\n'+players.map(p=>'P'+p.player+': '+(p.stats?.fps??'—')+' FPS').join(' · ')+ (roomMode==='wfc'?' · WFC connection status is shown in game.':' · DS packets sent / received: '+(s.sent??0)+' / '+(s.received??0))+(lastFrame&&Date.now()-lastFrame>1500?'\nVideo delayed — check internet connection.':'');
+    $('stats').textContent='Your console: '+(s.fps??'—')+' FPS · Room slowest: '+(emulatorRates.length?Math.min(...emulatorRates):'—')+' FPS · Video: '+displayFps+' FPS ('+streamMode+(streamMode.startsWith('H.264')?', target '+streamTarget:'')+')'+(pingMs!==null?' · Ping: '+pingMs+' ms':'')+' · '+(controlReady?(controlLatency===null?'Controls connected':'Control RTT: '+controlLatency+' ms'):(streamReady?'Controls: video socket':'Controls: HTTP fallback'))+'\n'+players.map(p=>'P'+p.player+': '+(p.stats?.fps??'—')+' FPS').join(' · ')+ (roomMode==='wfc'?' · WFC connection status is shown in game.':' · DS packets sent / received: '+(s.sent??0)+' / '+(s.received??0))+(pressFrameMs!==null?'\nPress → frame: '+pressFrameMs+' ms · Core wait: '+coreWaitMs+' ms':'\nPress → frame: '+(backendBuild==='latency-v4'?'press a game button to measure':'waiting for latency update'))+(serverFrameMs!==null?' · Server video: '+serverFrameMs+' ms · Decode: '+decodeMs+' ms':'')+(lastFrame&&Date.now()-lastFrame>1500?'\nVideo delayed — check internet connection.':'');
   }catch(e){if(t!==version)return;if(e.status===404||e.status===403){end('Room expired or cloud restarted.');return;}status('Cloud connection interrupted. Retrying…');}
   if(t===version)setTimeout(()=>poll(t),1000);
 }
@@ -546,6 +574,10 @@ function openControls(t,attempt=0){
     ws.onerror=failure;ws.onclose=failure;
   }catch{if(!ws){controlSocket=null;sendInput(true);}else failure();}
 }
+function recordSentInput(state,seq,at){
+  if((state.mask&~lastSentMask)||(state.touch&&!lastSentTouch)){pressTimes.set(seq,at);for(const [k,v] of pressTimes)if(at-v>3000||pressTimes.size>80)pressTimes.delete(k);}
+  lastSentMask=state.mask;lastSentTouch=state.touch;
+}
 function scheduleInputRetry(){
   if(inputRetry)return;
   const t=version;inputRetry=setTimeout(()=>{inputRetry=0;if(t===version&&dirty)sendInput(false,urgentDirty);},16);
@@ -557,14 +589,14 @@ async function sendInput(force=false,urgent=false){
   urgent=urgent||urgentDirty;
   const control=controlReady&&controlSocket?.readyState===WebSocket.OPEN?controlSocket:null;
   const video=streamReady&&streamSocket?.readyState===WebSocket.OPEN?streamSocket:null;
-  const oldest=inputTimes.values().next().value,stalled=oldest!==undefined&&performance.now()-oldest>Math.max(430,(controlLatency||100)*3);
+  const oldest=inputTimes.values().next().value,stalled=oldest!==undefined&&performance.now()-oldest>Math.max(270,(controlLatency||100)*2.5);
   const probing=stalled&&performance.now()-lastControlProbe>600;
   const candidates=stalled&&!probing?[video,control]:[control,video];
   for(const ws of candidates){
     if(!ws||ws.bufferedAmount>(ws===control?512:256))continue;
-    const seq=++inputSequence;
+    const seq=++inputSequence,at=performance.now();
     try{
-      ws.send(JSON.stringify({...state,seq}));
+      ws.send(JSON.stringify({...state,seq}));recordSentInput(state,seq,at);
       if(ws===controlSocket){lastControlProbe=performance.now();inputTimes.set(seq,lastControlProbe);if(inputTimes.size>40)inputTimes.delete(inputTimes.keys().next().value);}
       dirty=urgentDirty=false;lastInput=snapshot;lastInputAt=performance.now();return;
     }catch{}
@@ -574,7 +606,8 @@ async function sendInput(force=false,urgent=false){
   if(((control||video)||inputBusy)&&(!urgent||performance.now()-lastHttpEdge<35)){dirty=true;scheduleInputRetry();return;}
   lastHttpEdge=performance.now();
   const ownBusy=!inputBusy;inputBusy=true;dirty=urgentDirty=false;lastInput=snapshot;lastInputAt=performance.now();
-  try{await api(endpoint('/input'),{...json({...state,seq:++inputSequence}),keepalive:urgent});}
+  const seq=++inputSequence;recordSentInput(state,seq,performance.now());
+  try{await api(endpoint('/input'),{...json({...state,seq}),keepalive:urgent});}
   catch{if(t===version){dirty=true;urgentDirty||=urgent;scheduleInputRetry();}}
   finally{if(t===version&&ownBusy){inputBusy=false;if(dirty)scheduleInputRetry();}}
 }

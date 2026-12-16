@@ -2,14 +2,14 @@ import {initializeApp} from 'https://www.gstatic.com/firebasejs/11.10.0/firebase
 import {initializeAuth,inMemoryPersistence,signInAnonymously} from 'https://www.gstatic.com/firebasejs/11.10.0/firebase-auth.js';
 import {CLOUD_URL} from './config.js?v=joinfix-1';
 const $=id=>document.getElementById(id);
-const status=text=>{for(const id of ['status','playInfo'])if($(id).textContent!==text)$(id).textContent=text;};
+const status=text=>{for(const id of ['status','playInfo','hostHelp'])if($(id).textContent!==text)$(id).textContent=text;};
 const config={apiKey:'AIzaSyAjJBrkf-o5lhCZZDRLnLKEVdmDx9N94wo',authDomain:'nintendo-ds-online.firebaseapp.com',databaseURL:'https://nintendo-ds-online-default-rtdb.firebaseio.com',projectId:'nintendo-ds-online',appId:'1:157232469508:web:e4c600db85e7d504254751'};
 // Private invite = opaque room ID plus server-generated secret. The server verifies both.
 function parseInvite(value){const match=String(value).trim().match(/(?:#room=|^)([a-f0-9]{32})\.([A-Za-z0-9_-]{32})$/i);return match?{code:match[1].toLowerCase(),secret:match[2]}:null;}
 const cloud=CLOUD_URL.trim().replace(/\/+$/,'');
 let cloudReady=false;
 try{const u=new URL(cloud);cloudReady=u.protocol==='https:'&&u.pathname==='/'&&!u.username&&!u.password&&!u.search&&!u.hash;}catch{}
-let user,library,games=[],file=null,role=null,key='',code='',busy=false,version=0,inputBusy=false,dirty=true,lastInput='',lastFrame=0;
+let authInstance,authPending;let user,library,games=[],file=null,role=null,key='',code='',busy=false,version=0,inputBusy=false,dirty=true,lastInput='',lastFrame=0;
 let selection=0;const canvas=$('screen'),ctx=canvas.getContext('2d',{alpha:false});ctx.imageSmoothingEnabled=false;
 let wideLayout=false,immersive=false,nativeFullscreen=false,roomMode='cartridge';
 const SYSTEM_FILES=[['bios7','bios7.bin',[16384]],['bios9','bios9.bin',[4096]],['firmware','firmware.bin',[262144,524288]]];
@@ -22,12 +22,22 @@ let keyboard=0,pad=0,pointers=new Map(),touchId=null,x=0,y=0,touch=false;
 let streamSocket=null,streamDecoder=null,streamReady=false,streamMode='connecting',streamFrames=0,streamSample=0;
 let pendingDisplay=null,displayRAF=0,streamTarget=60,pendingRate=0,rateSentAt=0,streamStarted=0,pingMs=null,videoAverage=null,slowSamples=0,goodSamples=0,retried60=false,lastKeyRequest=0,lastRateChange=0,lastVideoAck=null;
 function update(){
-  $('host').disabled=!user||!cloudReady||!file||busy||!!role;$('join').disabled=!user||!cloudReady||busy||!!role;
+  // Keep buttons actionable so missing requirements show an explanation rather than a dead control.
+  $('host').disabled=busy||!!role;$('join').disabled=busy||!!role;
   $('game').disabled=busy||!!role;$('file').disabled=busy||!!role;$('joinCode').disabled=busy||!!role;$('playerCount').disabled=busy||!!role;$('playMode').disabled=busy||!!role;for(const [id] of SYSTEM_FILES)$(id).disabled=busy||!!role;
 }
-function rec(k){return new Promise((resolve,reject)=>{if(!library)return reject(Error('Library unavailable'));const r=library.transaction('roms','readonly').objectStore('roms').get(k);r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);});}
+function deadline(p,ms,message){let timer;return Promise.race([p,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error(message)),ms);})]).finally(()=>clearTimeout(timer));}
+function rec(k){return deadline(new Promise((resolve,reject)=>{if(!library)return reject(Error('Library unavailable'));const r=library.transaction('roms','readonly').objectStore('roms').get(k);r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);}),7000,'Local game library did not respond. Select the .nds file directly.');}
+function ensureAuth(){
+  if(user)return Promise.resolve(user);
+  if(!authPending){
+    const pending=Promise.resolve().then(()=>{if(!authInstance){const app=initializeApp(config);authInstance=initializeAuth(app,{persistence:inMemoryPersistence});}return signInAnonymously(authInstance);}).then(result=>{user=result.user;return user;});
+    authPending=pending;pending.then(()=>{if(authPending===pending)authPending=null;},()=>{if(authPending===pending)authPending=null;});
+  }
+  return deadline(authPending,15000,'Firebase sign-in timed out. Check your connection, then try again.');
+}
 async function readLibrary(){
-  try{library=await new Promise((resolve,reject)=>{const r=indexedDB.open('ds-app-studio-v1',1);r.onupgradeneeded=()=>r.transaction.abort();r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);});
+  try{library=await deadline(new Promise((resolve,reject)=>{const r=indexedDB.open('ds-app-studio-v1',1);r.onupgradeneeded=()=>r.transaction.abort();r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);r.onblocked=()=>reject(Error('Local library is blocked'));}),7000,'Local library did not respond');
     const c=await rec('ds-library-v4:catalog');games=Array.isArray(c)?c.filter(g=>typeof g?.name==='string'&&typeof g?.sha256==='string'):[];
     for(const g of games){const o=document.createElement('option');o.value=g.sha256;o.textContent=g.name;$('game').append(o);}
   }catch{}
@@ -42,7 +52,8 @@ async function suggestDownload(game,seq,name=''){
   setPlayMode('download');status('Mario Party DS uses Download Play. Select your own three DS system files below.');
 }
 $('game').onchange=async()=>{const seq=++selection;file=null;$('file').value='';update();try{const k=$('game').value;if(!k)return;const f=await rec(k);if(seq!==selection)return;if(!(f instanceof Blob)||!f.size)throw Error('Game file not found. Select it manually.');file=f;if(user&&cloudReady)status('Game selected.');if($('playMode').value==='download')setPlayMode('cartridge');void suggestDownload(f,seq,games.find(g=>g.sha256===k)?.name||'');}catch(e){status(e.message);}finally{update();}};
-$('file').onchange=()=>{selection++;const f=$('file').files[0];file=f&&/\.nds$/i.test(f.name)?f:null;$('game').value='';if(file&&user&&cloudReady)status('Game selected.');setPlayMode('cartridge');if(file)void suggestDownload(file,selection,f.name);update();};
+$('file').onchange=()=>{selection++;const f=$('file').files[0];file=f&&f.size?f:null;$('game').value='';if(file)status('Game selected: '+f.name+'.');else status('Select your .nds game file.');setPlayMode('cartridge');if(file)void suggestDownload(file,selection,f.name);update();};
+for(const [id,name,sizes] of SYSTEM_FILES)$(id).onchange=()=>{const selected=$(id).files[0];if(!selected){status('Select '+name+'.');return;}if(!sizes.includes(selected.size)){status(name+' has '+selected.size.toLocaleString()+' bytes; expected '+sizes.map(n=>n.toLocaleString()).join(' or ')+' bytes.');return;}status(name+' selected ('+selected.size.toLocaleString()+' bytes).');};
 async function api(endpoint,opts={},firebase=false){
   if(!cloudReady)throw Error('Cloud service URL has not been configured');
   const token=firebase?await user.getIdToken():key;
@@ -62,13 +73,18 @@ function play(t){
   active(t);busy=false;inputSequence=0;inputBusy=false;lastInputAt=0;$('play').hidden=false;$('playInvite').hidden=role!=='host';update();applyLayout();lastFrame=0;streamFrames=0;streamSample=Date.now();openControls(t);openStream(t);poll(t);
 }
 async function host(){
-  if($('host').disabled)return;
-  if(!file||file.size<512||file.size>128*1024*1024){status('Choose a DS file up to 128 MB.');return;}
+  if(busy||role)return;
+  if(!cloudReady){status('Cloud server is not configured.');return;}
+  // Some mobile pickers restore a FileList without delivering a change event.
+  const picked=$('file').files[0];if(picked&&picked.size){if(!/\.nds$/i.test(picked.name)){status('Select a DS game ending in .nds. Selected: '+picked.name);return;}file=picked;}
+  if(!file){status('Select Mario Party DS (the .nds game) above, not just the BIOS and firmware files.');return;}
+  if(file.size<512||file.size>128*1024*1024){status('Choose a DS game file up to 128 MB. Selected file: '+file.size.toLocaleString()+' bytes.');return;}
   const mode=$('playMode').value;
   const systemFiles=mode==='download'?SYSTEM_FILES.map(([id,name,sizes])=>({name,sizes,file:$(id).files[0]})):[];
-  for(const part of systemFiles){if(!part.file||!part.sizes.includes(part.file.size)){status('Select a valid '+part.name+' backup before creating a Download Play room.');return;}}
+  for(const part of systemFiles){if(!part.file){status('Select '+part.name+' before creating a Download Play room.');return;}if(!part.sizes.includes(part.file.size)){status(part.name+' has '+part.file.size.toLocaleString()+' bytes; expected '+part.sizes.map(n=>n.toLocaleString()).join(' or ')+' bytes. Choose the correct backup.');return;}}
   role='host';roomMode=mode;busy=true;const t=++version;update();display();
   try{
+    status('Signing in to Firebase…');await ensureAuth();active(t);
     status('Starting cloud service…');
     const players=Number($('playerCount').value);
     const result=await (await api('/api/rooms',json({size:file.size,players,mode}),true)).json();
@@ -93,11 +109,13 @@ async function host(){
   }catch(e){if(t===version)await end('Could not host: '+e.message);}
 }
 async function join(){
-  if($('join').disabled)return;
+  if(busy||role)return;
+  if(!cloudReady){status('Cloud server is not configured.');return;}
   const invite=parseInvite($('joinCode').value);
   if(!invite){status('Paste the full private invite link from Player 1. Old room codes no longer work.');return;}
   role='guest';busy=true;const t=++version;code=invite.code;update();display();
   try{
+    status('Signing in to Firebase…');await ensureAuth();active(t);
     status('Connecting to your private cloud console…');
     const result=await (await api(endpoint('/join'),json({invite:invite.secret}),true)).json();active(t);key=result.key;roomMode=result.mode||'cartridge';
     $('roomLink').value=location.origin+location.pathname+'#room='+code+'.'+invite.secret;
@@ -467,7 +485,10 @@ document.addEventListener('visibilitychange',()=>{if(document.hidden)allReleased
 function gamepad(){let m=0;try{const g=[...(navigator.getGamepads?.()||[])].find(p=>p?.connected&&p.mapping==='standard');if(g&&gameActive()&&document.hasFocus()){const map={0:0,1:8,2:1,3:9,4:10,5:11,8:2,9:3,12:4,13:5,14:6,15:7};for(const [b,bit] of Object.entries(map))if(g.buttons[b]?.pressed)m|=1<<bit;if(g.axes[0]<-.45)m|=1<<6;if(g.axes[0]>.45)m|=1<<7;if(g.axes[1]<-.45)m|=1<<4;if(g.axes[1]>.45)m|=1<<5;}}catch{}if(m!==pad){const released=!!(pad&~m);pad=m;changed(released);highlightButtons();}requestAnimationFrame(gamepad);}
 requestAnimationFrame(gamepad);setInterval(()=>{if(controlsMask()||touch||dirty||performance.now()-lastInputAt>750)sendInput(true);},60);
 const invite=parseInvite(location.hash);if(invite)$('joinCode').value=invite.code+'.'+invite.secret;
-try{
-  await readLibrary();const app=initializeApp(config);const auth=initializeAuth(app,{persistence:inMemoryPersistence});user=(await signInAnonymously(auth)).user;
-  status(!cloudReady?'Cloud server is not deployed/configured yet. Follow the setup instructions.':invite?'Private invite ready. Select Join room.':'Firebase ready. Create or join a private room.');update();
-}catch(e){status('Firebase connection failed: '+e.message);}
+// The game library may be blocked by Safari; do not delay authentication or button handlers.
+update();
+void readLibrary();
+void ensureAuth().then(()=>{
+  if(!role&&!busy&&$('status').textContent==='Connecting to Firebase…')status(!cloudReady?'Cloud server is not deployed/configured yet. Follow the setup instructions.':invite?'Private invite ready. Select Join room.':'Firebase ready. Create or join a private room.');
+  update();
+}).catch(e=>{if(!role&&!busy)status('Firebase sign-in: '+e.message+' You can press Create private room or Join room to retry.');update();});

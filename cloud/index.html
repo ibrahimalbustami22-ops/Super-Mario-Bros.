@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="referrer" content="no-referrer"><meta name="theme-color" content="#10141c"><title>DS Library · Cloud multiplayer</title>
+<style>
+:root{color-scheme:dark;background:#10141c;color:#f1f4fc;font:16px system-ui;--accent:#6269e8}
+*{box-sizing:border-box}body{margin:0}main{max-width:550px;margin:auto;padding:20px max(15px,env(safe-area-inset-left)) 30px}a{color:#b4bcff}h1{font-size:27px;margin:16px 0 6px}p{line-height:1.45;color:#bcc9e0;margin:10px 0}section{padding:16px;background:#1a2233;border:1px solid #34415a;border-radius:16px;margin:14px 0}button,input,select{font:inherit;border:1px solid #46536e;color:white;background:#253149;border-radius:11px;padding:12px;width:100%;margin:5px 0}button{cursor:pointer;font-weight:650;touch-action:none}button.primary{background:var(--accent);border-color:var(--accent)}button:disabled{opacity:.45;cursor:default}label{display:block;color:#bbc8dd;font-size:14px;margin-top:8px}input[type=file]{font-size:13px}#status{min-height:25px;overflow-wrap:anywhere}#roomLink{font:12px ui-monospace,monospace}#play{padding:10px}canvas,video{display:block;width:min(100%,350px);aspect-ratio:2/3;object-fit:contain;margin:0 auto;background:#05070b;border-radius:9px;touch-action:none;image-rendering:pixelated}#remoteCanvas{position:absolute;left:-10000px;top:0;width:256px;height:384px;pointer-events:none}#pad{max-width:440px;margin:auto;user-select:none;-webkit-user-select:none;touch-action:none}.shoulders,.start{display:flex;gap:14px;justify-content:space-between}.shoulders button{max-width:35%}.start{justify-content:center}.start button{max-width:32%;font-size:12px}.controls{display:flex;justify-content:space-between;align-items:center;gap:22px;margin:8px 0}.cross{width:150px;display:grid;grid-template-columns:repeat(3,1fr);grid-template-rows:repeat(3,47px);gap:2px}.cross button,.face button{padding:0;margin:0;font-size:20px;border-radius:12px;background:#36435e}.face{width:150px;display:grid;grid-template-columns:repeat(3,1fr);grid-template-rows:repeat(3,47px);gap:2px}.face button{border-radius:50%}.cross button.active,.face button.active,button.active{background:#727af5;border-color:#a8adff}.up,.x{grid-column:2;grid-row:1}.left,.y{grid-column:1;grid-row:2}.right,.a{grid-column:3;grid-row:2}.down,.b{grid-column:2;grid-row:3}#stats{font-size:12px;white-space:pre-line;color:#abb9d4}small{color:#aebbd4}[hidden]{display:none!important}
+
+/* One display surface for both DS screens, with a responsive control dock. */
+#play{
+  --key:clamp(32px,10vw,49px);--pad-gap:3px;
+  user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;
+}
+#play button,#play canvas,#stage{touch-action:none;-webkit-tap-highlight-color:transparent}
+#stage{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);grid-template-areas:"screen screen" "left right";gap:9px;align-items:center;min-width:0}
+#screenHolder{grid-area:screen;display:flex;align-items:center;justify-content:center;min-width:0;min-height:0;overflow:hidden}
+#screen{display:block;width:100%;max-width:100%;height:auto;aspect-ratio:2/3;object-fit:contain;margin:0;border-radius:3px;background:#000;flex:none;image-rendering:pixelated}
+.control-side{display:grid;grid-template-rows:1fr 1fr;gap:6px;min-width:0;min-height:0;align-items:center;justify-content:center;touch-action:none}
+.left-pad{grid-area:left;grid-template-columns:minmax(38px,62px) auto}
+.right-pad{grid-area:right;grid-template-columns:auto minmax(38px,62px)}
+.left-pad .cross{grid-column:2;grid-row:1/3}
+.right-pad .face{grid-column:1;grid-row:1/3}
+.left-pad .small-control{grid-column:1}
+.right-pad .small-control{grid-column:2}
+.control-side .small-control:first-child{grid-row:1}
+.control-side .small-control:last-child{grid-row:2}
+.control-side .cross,.control-side .face{width:calc(3 * var(--key) + 2 * var(--pad-gap));grid-template-columns:repeat(3,var(--key));grid-template-rows:repeat(3,var(--key));gap:var(--pad-gap);touch-action:none}
+.cross button,.face button{height:100%;width:100%;font-size:clamp(15px,4.8vw,23px);background:#313e56;border-color:#52617c;line-height:1}
+.cross{border-radius:12px;background:#182131}
+.face button{box-shadow:0 2px 0 #121924}
+.control-side .small-control{margin:0;width:100%;min-height:35px;padding:6px 2px;font-size:clamp(9px,2.8vw,12px);line-height:1.2}
+#play [data-bit].active{background:#8790ff;border-color:#c6caff;color:#090e22}
+#play [data-bit]:focus:not(:focus-visible){outline:none}
+.play-tools{display:flex;flex-wrap:wrap;align-items:center;gap:7px;margin-bottom:8px}
+.play-tools select,.play-tools button{width:auto;max-width:100%;margin:0;padding:8px;font-size:12px}
+.play-tools label{margin:0;display:flex;align-items:center;gap:5px;font-size:12px}
+#playLeave{margin-left:auto}#playInfo{font-size:12px;margin:4px 0;line-height:1.3}
+#layoutHelp{display:block;margin-top:6px;font-size:11px}
+#exitImmersive{display:none;position:absolute;right:max(7px,env(safe-area-inset-right));top:max(7px,env(safe-area-inset-top));z-index:3;margin:0;padding:0;width:36px;height:36px;line-height:1;font-size:21px;background:#18202dcc;border-color:#66728c;color:white;opacity:.82;border-radius:9px}
+body.landscape-playing,body.fullscreen-playing{overflow:hidden;overscroll-behavior:none}
+body.landscape-playing #play,body.fullscreen-playing #play,#play:fullscreen{
+  position:fixed;inset:0;z-index:1000;margin:0;border:0;border-radius:0;background:#0c1017;
+  display:flex;flex-direction:column;max-width:none;width:100%;height:100vh;height:100dvh;
+  padding:max(5px,env(safe-area-inset-top)) max(5px,env(safe-area-inset-right)) max(5px,env(safe-area-inset-bottom)) max(5px,env(safe-area-inset-left));
+  gap:5px;touch-action:none;
+}
+body.landscape-playing #play{--key:clamp(27px,min(5.8vw,13dvh),50px)}
+body.fullscreen-playing:not(.landscape-playing) #play{--key:clamp(26px,min(10vw,7.2dvh),49px)}
+@media(max-width:350px){body.fullscreen-playing:not(.landscape-playing) #play{--key:clamp(25px,9vw,34px)}}
+body.landscape-playing #stage,body.fullscreen-playing #stage{
+  flex:1;min-height:0;grid-template-rows:minmax(0,1fr) auto;align-items:stretch;gap:5px;
+}
+body.landscape-playing:not(.bottom-dock) #stage{
+  grid-template-columns:auto minmax(0,1fr) auto;grid-template-rows:minmax(0,1fr);grid-template-areas:"left screen right";
+}
+body.landscape-playing:not(.bottom-dock) .control-side{
+  grid-template-columns:auto;grid-template-rows:auto auto auto;align-content:center;justify-items:center;gap:7px;
+}
+body.landscape-playing:not(.bottom-dock) .control-side .cross,body.landscape-playing:not(.bottom-dock) .control-side .face{grid-column:1;grid-row:2}
+body.landscape-playing:not(.bottom-dock) .control-side .small-control{grid-column:1;min-height:33px;max-width:96px}
+body.landscape-playing:not(.bottom-dock) .control-side .small-control:first-child{grid-row:1}
+body.landscape-playing:not(.bottom-dock) .control-side .small-control:last-child{grid-row:3}
+body.landscape-playing #screen{aspect-ratio:8/3}
+body.landscape-playing #screen,body.fullscreen-playing #screen{max-width:none;max-height:none}
+body.landscape-playing .play-tools{flex:none;margin:0;gap:5px;flex-wrap:wrap}
+body.landscape-playing .play-tools label,body.landscape-playing .play-tools button,body.landscape-playing .play-tools select{font-size:11px}
+body.landscape-playing .play-tools button,body.landscape-playing .play-tools select{padding:5px}
+body.landscape-playing #playInfo{margin:0;font-size:11px}
+body.landscape-playing #stats{margin:0;font-size:10px;line-height:1.3;white-space:normal}
+body.landscape-playing #layoutHelp{display:none}
+/* Immersive and controller modes must allocate space to gameplay, not status text. */
+body.fullscreen-playing .play-tools,body.fullscreen-playing #playInfo,body.fullscreen-playing #stats,body.fullscreen-playing #layoutHelp{display:none}
+body.fullscreen-playing #exitImmersive{display:block}
+body.fullscreen-playing #play{background:#000}
+body.controller-playing #stage{grid-template-columns:minmax(0,1fr)!important;grid-template-rows:minmax(0,1fr)!important;grid-template-areas:"screen"!important}
+body.controller-playing .control-side{display:none!important}
+body.controller-playing #screen{max-width:none}
+#downloadFiles{padding:8px 0}
+#downloadFiles p{font-size:12px}
+@media(max-width:350px){#play{--key:clamp(25px,9vw,38px)}.control-side{gap:3px}.control-side .small-control{min-height:28px}}
+@media(max-height:330px){body.landscape-playing #playInfo{display:none}}
+
+/* Fullscreen: the game occupies the viewport; the pads float over it.
+   The regular dock is unchanged when exiting fullscreen. */
+body.fullscreen-playing #play{padding:0;gap:0;background:#000}
+body.fullscreen-playing #stage{
+  position:relative;display:grid;grid-template-columns:minmax(0,1fr)!important;
+  grid-template-rows:minmax(0,1fr)!important;grid-template-areas:"screen"!important;gap:0;
+}
+body.fullscreen-playing #screenHolder{width:100%;height:100%}
+body.fullscreen-playing #screen{border-radius:0}
+body.fullscreen-playing.fill-playing #screen{object-fit:fill}
+body.fullscreen-playing #play{--key:clamp(33px,min(10.5vw,8.5dvh),59px);--pad-gap:4px}
+body.fullscreen-playing.landscape-playing #play{--key:clamp(29px,min(5.7vw,13.3dvh),58px)}
+body.fullscreen-playing .control-side{
+  position:absolute;z-index:2;display:grid;grid-area:auto!important;grid-template-columns:auto!important;
+  grid-template-rows:auto auto auto!important;align-content:center;justify-items:center;
+  gap:7px;min-width:0;pointer-events:none;background:none;box-shadow:none;
+  bottom:max(13px,env(safe-area-inset-bottom));
+}
+body.fullscreen-playing.landscape-playing .control-side{
+  top:50%;bottom:auto;transform:translateY(-50%);
+}
+body.fullscreen-playing .left-pad{left:max(10px,env(safe-area-inset-left))}
+body.fullscreen-playing .right-pad{right:max(10px,env(safe-area-inset-right))}
+body.fullscreen-playing .control-side .cross,body.fullscreen-playing .control-side .face{
+  grid-column:1!important;grid-row:2!important;background:none!important;
+  border:0;box-shadow:none;pointer-events:none
+}
+body.fullscreen-playing .control-side .cross{pointer-events:auto}
+body.fullscreen-playing #play [data-bit]{
+  border:1.5px solid rgba(255,255,255,.55);border-radius:50%;
+  color:#fff;background:rgba(15,20,26,.13);box-shadow:none;
+  text-shadow:0 1px 3px #000,0 0 5px #000;pointer-events:auto;
+  transition:none;opacity:1;outline-offset:1px;
+}
+body.fullscreen-playing #play [data-bit].active{
+  background:rgba(255,255,255,.32);border-color:#fff;color:#fff;
+}
+body.fullscreen-playing .control-side .small-control{
+  grid-column:1!important;min-height:0;max-width:none!important;
+  width:var(--key);height:var(--key);padding:0;font-size:clamp(8px,1.8vw,12px);font-weight:750;
+}
+body.fullscreen-playing .control-side .small-control:first-child{grid-row:1!important;font-size:clamp(14px,3vw,20px)}
+body.fullscreen-playing .control-side .small-control:last-child{grid-row:3!important}
+#soundOverlay{display:none;position:absolute;z-index:4;left:max(8px,env(safe-area-inset-left));top:max(8px,env(safe-area-inset-top));width:38px;height:38px;margin:0;padding:0;background:#1119;border:1px solid #fff7;border-radius:50%;font-size:17px;line-height:1}
+body.fullscreen-playing #soundOverlay{display:block}
+body.fullscreen-playing #exitImmersive{z-index:4;background:#1119;border-color:#fff7;border-radius:50%}
+@media(max-height:280px) and (orientation:landscape){
+  body.fullscreen-playing.landscape-playing #play{--key:clamp(25px,11.6dvh,42px);--pad-gap:2px}
+  body.fullscreen-playing .control-side{gap:3px}
+}
+</style></head><body><main>
+<a href="../">← DS Library</a><h1>Online multiplayer</h1><p>Private rooms</p>
+<p id="status" role="status" aria-live="polite">Connecting to Firebase…</p>
+<section id="setup"><label for="game">Host a game from your library</label><select id="game"><option value="">Choose a game</option></select><label for="file">Or select your own DS game</label><input id="file" type="file" accept=".nds"><label id="countLabel" for="playerCount">Total players</label><select id="playerCount"><option value="1" disabled hidden>1 virtual console (physical DS joins in game)</option><option value="2" selected>2 players (fastest)</option><option value="3">3 players</option><option value="4">4 players</option></select><label for="playMode">Multiplayer mode</label><select id="playMode"><option value="cartridge">Regular multiplayer (same game on all consoles)</option><option value="download">DS Download Play (experimental)</option><option value="wfc">Nintendo WFC · physical DS (experimental)</option></select><div id="downloadFiles" hidden><p>For Mario Party DS and other single-cartridge games. The host runs the game and guests boot into the DS menu. Select your own bootable DS or DS Lite system backups. Do not upload anyone else's files or firmware containing personal information or saved Wi-Fi credentials; the files are sent to the private cloud room and removed when it closes.</p><label for="bios7">ARM7 BIOS (bios7.bin)</label><input id="bios7" type="file"><label for="bios9">ARM9 BIOS (bios9.bin)</label><input id="bios9" type="file"><label for="firmware">Bootable firmware (firmware.bin)</label><input id="firmware" type="file"></div><div id="wfcSetup" hidden><p>For games with a Nintendo Wi-Fi Connection menu, such as Mario Kart DS. Physical consoles connect using Kaeru WFC in the game, not the website invite. Choose one virtual console if only you are using the app. Game progress and WFC registration are temporary for this session.</p><label for="wfcAccess">Private WFC access code (set in Railway)</label><input id="wfcAccess" type="password" autocomplete="off" maxlength="128" placeholder="Enter your private WFC code"><small>Play with people you know using the game’s Friends mode. No DS BIOS files needed for this mode. See <a href="https://kaeru.world/projects/wfc" target="_blank" rel="noopener noreferrer">physical DS setup</a>.</small></div><button id="host" class="primary" disabled>Create private room</button><p id="hostHelp" role="status" style="font-size:13px;margin:6px 0 10px;overflow-wrap:anywhere">Loading multiplayer.</p><small>Choose the number of players your game mode supports. The cloud runs only the selected number of consoles. More consoles require more processing power. Your selected game file is uploaded to your private session and deleted when the room ends. Only use a game you own.</small><hr style="border:0;border-top:1px solid #34415a;margin:18px 0"><label for="joinCode">Private invite link</label><input id="joinCode" placeholder="Paste the full invite link" autocomplete="off"><button id="join" disabled>Join room</button></section>
+<section id="room" hidden><label for="roomLink">Private invite link — share only with your players</label><input id="roomLink" readonly><button id="copy">Copy invite</button><button id="leave">Leave room</button></section>
+<section id="play" hidden>
+<div class="play-tools">
+<label for="layoutMode">Layout <select id="layoutMode"><option value="auto">Auto</option><option value="portrait">Portrait</option><option value="landscape">Landscape</option></select></label>
+<label for="videoSpeed">Video <select id="videoSpeed"><option value="auto">Low latency (auto)</option><option value="60">60 FPS priority</option><option value="30">30 FPS</option></select></label>
+<label for="controllerMode">Controls <select id="controllerMode"><option value="auto">Auto / Xbox</option><option value="touch">Keep touch controls</option></select></label>
+<label for="fullSize">Fullscreen size <select id="fullSize"><option value="fit">Fit (no distortion)</option><option value="fill">Fill (stretch)</option></select></label>
+<button id="soundToggle" type="button" aria-pressed="true">Sound on</button><button id="fullscreenToggle" type="button" aria-pressed="false">⛶ Fullscreen</button><button id="playInvite" type="button" hidden>Copy invite</button><button id="playLeave" type="button">Leave</button>
+</div>
+<button id="soundOverlay" type="button" aria-label="Sound" aria-pressed="true" title="Sound">🔊</button>
+<button id="exitImmersive" type="button" aria-label="Exit fullscreen" title="Exit fullscreen">⤢</button>
+<p id="playInfo" aria-live="off"></p>
+<div id="stage">
+<div id="screenHolder"><canvas id="screen" width="256" height="384" aria-label="Your DS screens"></canvas></div>
+<div class="control-side left-pad"><button class="small-control" data-bit="10">L</button><div class="cross"><button class="up" data-bit="4">↑</button><button class="left" data-bit="6">←</button><button class="right" data-bit="7">→</button><button class="down" data-bit="5">↓</button></div><button class="small-control" data-bit="2">SELECT</button></div>
+<div class="control-side right-pad"><button class="small-control" data-bit="11">R</button><div class="face"><button class="x" data-bit="9">X</button><button class="y" data-bit="1">Y</button><button class="a" data-bit="8">A</button><button class="b" data-bit="0">B</button></div><button class="small-control" data-bit="3">START</button></div>
+</div>
+<p id="stats">Waiting for cloud emulator…</p><small id="layoutHelp">Keyboard: arrows, X/A, Z/B, A/X, S/Y, Q/L, W/R, Enter/Start, Shift/Select. Touch the lower screen (right screen in landscape). Xbox: connect your controller and press any button to enter fullscreen.</small>
+</section>
+</main><script type="module" src="main.js?v=immersive-audio-20261215-1"></script><script>setTimeout(()=>{const s=document.getElementById("status");if(s.textContent==="Connecting to Firebase…"){s.textContent="Could not load Firebase. Check your internet and refresh.";document.getElementById("hostHelp").textContent=s.textContent;}},20000);</script></body></html>

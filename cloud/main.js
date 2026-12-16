@@ -1,0 +1,673 @@
+import {initializeApp} from 'https://www.gstatic.com/firebasejs/11.10.0/firebase-app.js';
+import {initializeAuth,inMemoryPersistence,signInAnonymously} from 'https://www.gstatic.com/firebasejs/11.10.0/firebase-auth.js';
+import {CLOUD_URL} from './config.js?v=joinfix-1';
+const $=id=>document.getElementById(id);
+const status=text=>{for(const id of ['status','playInfo','hostHelp'])if($(id).textContent!==text)$(id).textContent=text;};
+const config={apiKey:'AIzaSyAjJBrkf-o5lhCZZDRLnLKEVdmDx9N94wo',authDomain:'nintendo-ds-online.firebaseapp.com',databaseURL:'https://nintendo-ds-online-default-rtdb.firebaseio.com',projectId:'nintendo-ds-online',appId:'1:157232469508:web:e4c600db85e7d504254751'};
+// Private invite = opaque room ID plus server-generated secret. The server verifies both.
+function parseInvite(value){const match=String(value).trim().match(/(?:#room=|^)([a-f0-9]{32})\.([A-Za-z0-9_-]{32})$/i);return match?{code:match[1].toLowerCase(),secret:match[2]}:null;}
+const cloud=CLOUD_URL.trim().replace(/\/+$/,'');
+let cloudReady=false;
+try{const u=new URL(cloud);cloudReady=u.protocol==='https:'&&u.pathname==='/'&&!u.username&&!u.password&&!u.search&&!u.hash;}catch{}
+let authInstance,authPending;let user,library,games=[],file=null,role=null,key='',code='',busy=false,version=0,inputBusy=false,dirty=true,lastInput='',lastFrame=0;
+let selection=0;const canvas=$('screen'),ctx=canvas.getContext('2d',{alpha:false});ctx.imageSmoothingEnabled=false;
+const backing=document.createElement('canvas');backing.width=256;backing.height=384;
+const backingCtx=backing.getContext('2d',{alpha:false});backingCtx.imageSmoothingEnabled=false;
+let wideLayout=false,immersive=false,nativeFullscreen=false,roomMode='cartridge',roomCapacity=2;
+let controllerPresent=false,autoImmersive=false,focusActive=true;
+let soundWanted=true,audioCtx=null,audioSocket=null,audioRetry=0,audioReady=false,audioNext=0,audioExpected=null,audioAttempts=0,audioUnavailable=false,audioFormat="s16le-stereo";const audioNodes=new Set();
+const SYSTEM_FILES=[['bios7','bios7.bin',[16384]],['bios9','bios9.bin',[4096]],['firmware','firmware.bin',[262144,524288]]];
+let lastInputAt=0,inputRetry=0,inputRAF=0,urgentDirty=false,lastHttpEdge=0,lastControlProbe=0;const contacts=new Map(),keysDown=new Set();
+let controlSocket=null,controlReady=false,controlLatency=null,inputSequence=0;
+const inputTimes=new Map();
+let keyboard=0,pad=0,pointers=new Map(),touchId=null,x=0,y=0,touch=false;
+let streamSocket=null,streamDecoder=null,streamReady=false,streamMode='connecting',streamFrames=0,streamSample=0;
+let pendingDisplay=null,displayRAF=0,streamTarget=60,pendingRate=0,rateSentAt=0,streamStarted=0,pingMs=null,videoAverage=null,minimumPing=null,slowSamples=0,goodSamples=0,retried60=false,lastKeyRequest=0,lastRateChange=0,lastVideoAck=null;
+function update(){
+  // Keep buttons actionable so missing requirements show an explanation rather than a dead control.
+  $('host').disabled=busy||!!role;$('join').disabled=busy||!!role;
+  $('game').disabled=busy||!!role;$('file').disabled=busy||!!role;$('joinCode').disabled=busy||!!role;$('playerCount').disabled=busy||!!role;$('playMode').disabled=busy||!!role;$('wfcAccess').disabled=busy||!!role;for(const [id] of SYSTEM_FILES)$(id).disabled=busy||!!role;
+}
+function deadline(p,ms,message){let timer;return Promise.race([p,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error(message)),ms);})]).finally(()=>clearTimeout(timer));}
+function rec(k){return deadline(new Promise((resolve,reject)=>{if(!library)return reject(Error('Library unavailable'));const r=library.transaction('roms','readonly').objectStore('roms').get(k);r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);}),7000,'Local game library did not respond. Select the .nds file directly.');}
+function ensureAuth(){
+  if(user)return Promise.resolve(user);
+  if(!authPending){
+    const pending=Promise.resolve().then(()=>{if(!authInstance){const app=initializeApp(config);authInstance=initializeAuth(app,{persistence:inMemoryPersistence});}return signInAnonymously(authInstance);}).then(result=>{user=result.user;return user;});
+    authPending=pending;pending.then(()=>{if(authPending===pending)authPending=null;},()=>{if(authPending===pending)authPending=null;});
+  }
+  return deadline(authPending,15000,'Firebase sign-in timed out. Check your connection, then try again.');
+}
+async function readLibrary(){
+  try{library=await deadline(new Promise((resolve,reject)=>{const r=indexedDB.open('ds-app-studio-v1',1);r.onupgradeneeded=()=>r.transaction.abort();r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);r.onblocked=()=>reject(Error('Local library is blocked'));}),7000,'Local library did not respond');
+    const c=await rec('ds-library-v4:catalog');games=Array.isArray(c)?c.filter(g=>typeof g?.name==='string'&&typeof g?.sha256==='string'):[];
+    for(const g of games){const o=document.createElement('option');o.value=g.sha256;o.textContent=g.name;$('game').append(o);}
+  }catch{}
+}
+function setPlayMode(mode){
+  const wasWfc=!$('wfcSetup').hidden,isWfc=mode==='wfc';
+  $('playMode').value=mode;$('downloadFiles').hidden=mode!=='download';$('wfcSetup').hidden=!isWfc;
+  const solo=$('playerCount').querySelector('option[value="1"]');solo.disabled=!isWfc;solo.hidden=!isWfc;
+  $('countLabel').textContent=isWfc?'Virtual consoles (physical DS players join in game)':'Total players';
+  if(isWfc&&!wasWfc)$('playerCount').value='1';else if(!isWfc&&$('playerCount').value==='1')$('playerCount').value='2';
+  $('host').textContent=isWfc?'Start WFC session':'Create private room';
+}
+$('playMode').onchange=()=>setPlayMode($('playMode').value);
+async function suggestDownload(game,seq,name=''){
+  // Mario Party DS has game code A8T + region. Never switch selection after another file is picked.
+  let marioParty=/mario[\s_\-]*party/i.test(name);
+  try{const header=new Uint8Array(await game.slice(12,16).arrayBuffer());marioParty ||= String.fromCharCode(...header).startsWith('A8T');}catch{}
+  if(seq!==selection||busy||role||!marioParty)return;
+  setPlayMode('download');status('Mario Party DS uses Download Play. Select your own three DS system files below.');
+}
+$('game').onchange=async()=>{const seq=++selection;file=null;$('file').value='';update();try{const k=$('game').value;if(!k)return;const f=await rec(k);if(seq!==selection)return;if(!(f instanceof Blob)||!f.size)throw Error('Game file not found. Select it manually.');file=f;if(user&&cloudReady)status('Game selected.');if($('playMode').value==='download')setPlayMode('cartridge');void suggestDownload(f,seq,games.find(g=>g.sha256===k)?.name||'');}catch(e){status(e.message);}finally{update();}};
+$('file').onchange=()=>{selection++;const f=$('file').files[0];file=f&&f.size?f:null;$('game').value='';if(file)status('Game selected: '+f.name+'.');else status('Select your .nds game file.');if($('playMode').value!=='wfc')setPlayMode('cartridge');if(file)void suggestDownload(file,selection,f.name);update();};
+for(const [id,name,sizes] of SYSTEM_FILES)$(id).onchange=()=>{const selected=$(id).files[0];if(!selected){status('Select '+name+'.');return;}if(!sizes.includes(selected.size)){status(name+' has '+selected.size.toLocaleString()+' bytes; expected '+sizes.map(n=>n.toLocaleString()).join(' or ')+' bytes.');return;}status(name+' selected ('+selected.size.toLocaleString()+' bytes).');};
+async function api(endpoint,opts={},firebase=false){
+  if(!cloudReady)throw Error('Cloud service URL has not been configured');
+  const token=firebase?await user.getIdToken():key;
+  const headers=new Headers(opts.headers||{});headers.set('Authorization','Bearer '+token);
+  const r=await fetch(cloud+endpoint,{...opts,headers,cache:'no-store',referrerPolicy:'no-referrer'});
+  if(!r.ok){let d;try{d=await r.json();}catch{}const err=Error(typeof d?.detail==='string'?d.detail:'Cloud service error '+r.status);err.status=r.status;throw err;}
+  return r;
+}
+const json=(body)=>({method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+const endpoint=(suffix='')=>'/api/rooms/'+code+suffix;
+const active=t=>{if(t!==version)throw Error('Room closed');};
+function display(){
+  $('setup').hidden=true;$('room').hidden=false;$('copy').disabled=true;$('roomLink').value='';
+  $('play').hidden=true;$('stats').textContent='Starting cloud emulator…';resetControls();applyLayout();
+}
+function play(t){
+  active(t);busy=false;inputSequence=0;inputBusy=false;lastInputAt=0;$('play').hidden=false;$('playInvite').hidden=role!=='host'||roomCapacity<2;if(roomCapacity===1)$('room').hidden=true;update();applyLayout();backingCtx.fillStyle='#000';backingCtx.fillRect(0,0,256,384);paintDisplay();lastFrame=0;streamFrames=0;streamSample=Date.now();openControls(t);openStream(t);audioAttempts=0;audioUnavailable=false;void unlockAudio();poll(t);
+}
+async function host(){
+  if(busy||role)return;
+  void unlockAudio();
+  if(!cloudReady){status('Cloud server is not configured.');return;}
+  // Some mobile pickers restore a FileList without delivering a change event.
+  const picked=$('file').files[0];if(picked&&picked.size){if(!/\.nds$/i.test(picked.name)){status('Select a DS game ending in .nds. Selected: '+picked.name);return;}file=picked;}
+  if(!file){status('Select your .nds game above, not just the system files.');return;}
+  if(file.size<512||file.size>128*1024*1024){status('Choose a DS game file up to 128 MB. Selected file: '+file.size.toLocaleString()+' bytes.');return;}
+  const mode=$('playMode').value;
+  const wfcCode=mode==='wfc'?$('wfcAccess').value:'';
+  if(mode==='wfc'){
+    if(wfcCode.length<20){status('Enter the private WFC access code configured in Railway (at least 20 characters).');return;}
+    try{const header=new Uint8Array(await file.slice(12,16).arrayBuffer());if(String.fromCharCode(...header).startsWith('A8T')){status('Mario Party DS uses Download Play, not Nintendo WFC. Choose a WFC-enabled game such as Mario Kart DS.');return;}}catch{}
+    if(busy||role)return;
+  }
+  const systemFiles=mode==='download'?SYSTEM_FILES.map(([id,name,sizes])=>({name,sizes,file:$(id).files[0]})):[];
+  for(const part of systemFiles){if(!part.file){status('Select '+part.name+' before creating a Download Play room.');return;}if(!part.sizes.includes(part.file.size)){status(part.name+' has '+part.file.size.toLocaleString()+' bytes; expected '+part.sizes.map(n=>n.toLocaleString()).join(' or ')+' bytes. Choose the correct backup.');return;}}
+  role='host';roomMode=mode;busy=true;const t=++version;update();display();
+  try{
+    status('Signing in to Firebase…');await ensureAuth();active(t);
+    status('Starting cloud service…');
+    const players=Number($('playerCount').value);
+    const result=await (await api('/api/rooms',json({size:file.size,players,mode,...(mode==='wfc'?{wfcCode}:{})}),true)).json();
+    if(mode==='wfc')$('wfcAccess').value='';
+    active(t);code=result.code;key=result.key;
+    const capacity=result.capacity||2;roomCapacity=capacity;if(capacity!==players)throw Error('The cloud has not deployed the selected console count. Wait for its deployment.');
+    if(mode!=='cartridge'&&result.mode!==mode)throw Error('The cloud server has not deployed '+(mode==='wfc'?'Nintendo WFC':'Download Play')+' yet.');
+    for(const part of systemFiles){
+      status('Uploading private DS system file: '+part.name);
+      await api(endpoint('/system/'+part.name),{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:part.file});active(t);
+    }
+    const chunk=512*1024;
+    for(let offset=0;offset<file.size;offset+=chunk){
+      active(t);status('Uploading game to private cloud session: '+Math.round(offset*100/file.size)+'%');
+      const blob=file.slice(offset,offset+chunk);
+      await api(endpoint('/upload/'+offset),{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:blob});
+      active(t);
+    }
+    status('Booting '+capacity+' DS consoles…');await api(endpoint('/start'),{method:'POST'});active(t);
+    const link=new URL(location.href);link.hash='room='+code+'.'+result.invite;link.search='';$('roomLink').value=link.href;$('copy').disabled=false;
+    status(mode==='wfc'?'WFC console ready. Open Nintendo WFC in your game; use friend codes with the physical DS.':'Private room ready. Share the same invite with up to '+(capacity-1)+' other players.');
+    play(t);
+  }catch(e){if(t===version)await end('Could not host: '+e.message);}
+}
+async function join(){
+  if(busy||role)return;
+  void unlockAudio();
+  if(!cloudReady){status('Cloud server is not configured.');return;}
+  const invite=parseInvite($('joinCode').value);
+  if(!invite){status('Paste the full private invite link from Player 1. Old room codes no longer work.');return;}
+  role='guest';busy=true;const t=++version;code=invite.code;update();display();
+  try{
+    status('Signing in to Firebase…');await ensureAuth();active(t);
+    status('Connecting to your private cloud console…');
+    const result=await (await api(endpoint('/join'),json({invite:invite.secret}),true)).json();active(t);key=result.key;roomMode=result.mode||'cartridge';roomCapacity=result.capacity||2;
+    $('roomLink').value=location.origin+location.pathname+'#room='+code+'.'+invite.secret;
+    play(t);
+  }catch(e){if(t===version)await end('Could not join: '+e.message);}
+}
+async function end(message='Left room.'){
+  const oldKey=key,oldCode=code;
+  resetControls();changed(true);version++;closeControls();closeStream();closeAudio();if(audioCtx?.state==='running')void audioCtx.suspend().catch(()=>{});role=null;key='';code='';busy=false;inputBusy=false;controllerPresent=false;autoImmersive=false;document.body.classList.remove('controller-playing');
+  exitFullscreen();resetControls();$('play').hidden=true;applyLayout();roomMode='cartridge';roomCapacity=2;$('room').hidden=true;$('setup').hidden=false;status(message);update();
+  if(oldKey&&oldCode){try{await fetch(cloud+'/api/rooms/'+oldCode,{method:'DELETE',headers:{Authorization:'Bearer '+oldKey},cache:'no-store',referrerPolicy:'no-referrer'});}catch{}}
+}
+$('host').onclick=host;$('join').onclick=join;$('leave').onclick=()=>end();$('playLeave').onclick=()=>end();
+$('copy').onclick=async()=>{try{await navigator.clipboard.writeText($('roomLink').value);status('Invite copied.');}catch{$('roomLink').select();status('Copy the selected invite.');}};
+$('playInvite').onclick=()=>$('copy').click();
+const landscapeQuery=matchMedia('(orientation: landscape)');
+try{const pref=localStorage.getItem('ds-cloud-layout');if(['auto','portrait','landscape'].includes(pref))$('layoutMode').value=pref;
+  if(localStorage.getItem('ds-cloud-controller')==='touch')$('controllerMode').value='touch';
+  if(localStorage.getItem('ds-cloud-fullsize')==='fill')$('fullSize').value='fill';
+  soundWanted=localStorage.getItem('ds-cloud-sound')!=='off';}catch{}
+const playEl=$('play'),holder=$('screenHolder');
+const getFullscreen=()=>document.fullscreenElement||document.webkitFullscreenElement||null;
+function updateFullscreen(){
+  document.body.classList.toggle('fullscreen-playing',immersive&&!playEl.hidden);
+  document.body.classList.toggle('fill-playing',immersive&&$('fullSize').value==='fill');
+  $('fullscreenToggle').textContent=immersive?'Exit fullscreen':'⛶ Fullscreen';
+  $('fullscreenToggle').setAttribute('aria-pressed',String(immersive));
+  applyLayout();
+}
+function enterFullscreen(native=true){
+  if(playEl.hidden||immersive)return;
+  immersive=true;updateFullscreen();
+  // Automatic controller entry must work even without a native fullscreen user gesture.
+  if(!native)return;
+  const request=playEl.requestFullscreen||playEl.webkitRequestFullscreen;
+  if(request){try{Promise.resolve(request.call(playEl)).catch(()=>{});}catch{}}
+}
+function exitFullscreen(){
+  immersive=false;nativeFullscreen=false;autoImmersive=false;
+  if(getFullscreen()===playEl){const exit=document.exitFullscreen||document.webkitExitFullscreen;if(exit){try{Promise.resolve(exit.call(document)).catch(()=>{});}catch{}}}
+  updateFullscreen();
+}
+function fullscreenChanged(){
+  const actual=getFullscreen()===playEl;
+  if(actual&&playEl.hidden){exitFullscreen();return;}
+  if(actual){nativeFullscreen=true;immersive=true;updateFullscreen();}
+  else if(nativeFullscreen){nativeFullscreen=false;immersive=false;autoImmersive=false;updateFullscreen();}
+}
+$('fullscreenToggle').onclick=()=>immersive?exitFullscreen():enterFullscreen();
+$('exitImmersive').onclick=exitFullscreen;
+document.addEventListener('fullscreenchange',fullscreenChanged);
+document.addEventListener('webkitfullscreenchange',fullscreenChanged);
+window.addEventListener('keydown',e=>{if(e.key==='Escape'&&immersive&&!getFullscreen()){e.preventDefault();exitFullscreen();}});
+function fitScreen(){
+  if(playEl.hidden)return;
+  const fixed=wideLayout||immersive;
+  if(!fixed){canvas.style.width=canvas.style.height='';return;}
+  const w=wideLayout?512:256,h=wideLayout?192:384;
+  const scale=Math.min(holder.clientWidth/w,holder.clientHeight/h);
+  if(immersive&&$('fullSize').value==='fill'){canvas.style.width=holder.clientWidth+'px';canvas.style.height=holder.clientHeight+'px';return;}
+  if(scale>0){const width=Math.floor(w*scale)+'px',height=Math.floor(h*scale)+'px';
+    if(canvas.style.width!==width)canvas.style.width=width;if(canvas.style.height!==height)canvas.style.height=height;}
+}
+let layoutRAF=0;
+function applyLayout(){
+  const mode=$('layoutMode').value;
+  const wide=!playEl.hidden&&(mode==='landscape'||(mode==='auto'&&landscapeQuery.matches));
+  document.body.classList.toggle('landscape-playing',wide);
+  document.body.classList.toggle('controller-playing',controllerPresent&&!playEl.hidden);
+  if(wide!==wideLayout){
+    // A rotated finger must not remain held. Preserve keyboard and controller input.
+    releaseTouches();wideLayout=wide;canvas.width=wide?512:256;canvas.height=wide?192:384;
+    ctx.imageSmoothingEnabled=false;paintDisplay();
+  }
+  // Most phones benefit from putting the two pads at opposite ends of a short bottom dock
+  // when it gives the screens more space. Wider displays retain the outer-edge side pads.
+  const vw=window.visualViewport?.width||window.innerWidth,vh=window.visualViewport?.height||window.innerHeight;
+  const keySize=Math.max(27,Math.min(vw*.058,vh*.13,50));
+  const sideWidth=Math.max(0,vw-2*(3*keySize+6)-24);
+  const sideScale=Math.min(sideWidth/512,vh/192);
+  const dockScale=Math.min((vw-12)/512,Math.max(0,vh-(3*keySize+14)-(immersive?0:80))/192);
+  document.body.classList.toggle('bottom-dock',wide&&!controllerPresent&&dockScale>sideScale*1.13);
+  fitScreen();if(!layoutRAF)layoutRAF=requestAnimationFrame(()=>{layoutRAF=0;fitScreen();});
+}
+$('fullSize').onchange=()=>{try{localStorage.setItem('ds-cloud-fullsize',$('fullSize').value);}catch{}updateFullscreen();};
+$('layoutMode').onchange=()=>{try{localStorage.setItem('ds-cloud-layout',$('layoutMode').value);}catch{}applyLayout();};
+$('controllerMode').onchange=()=>{try{localStorage.setItem('ds-cloud-controller',$('controllerMode').value);}catch{}if($('controllerMode').value==='touch')updateController(false);};
+window.addEventListener('resize',applyLayout);
+window.visualViewport?.addEventListener('resize',applyLayout);
+landscapeQuery.addEventListener?.('change',applyLayout);
+if(typeof ResizeObserver==='function')new ResizeObserver(fitScreen).observe(holder);
+function paintDisplay(){
+  // Composite the two halves into ONE visible canvas in a single paint.
+  if(wideLayout){ctx.drawImage(backing,0,0,256,192,0,0,256,192);ctx.drawImage(backing,0,192,256,192,256,0,256,192);}
+  else ctx.drawImage(backing,0,0,256,384);
+}
+function drawDSFrame(source){
+  backingCtx.drawImage(source,0,0,256,384);paintDisplay();
+}
+function updateSoundUI(){
+  const unlocked=audioCtx?.state==='running';
+  const label=!soundWanted?'Sound off':audioUnavailable?'Sound unavailable':!unlocked?'Tap for sound':audioReady?'Sound on':'Sound connecting…';
+  $('soundToggle').textContent=label;
+  $('soundToggle').setAttribute('aria-pressed',String(soundWanted));
+  const icon=$('soundOverlay');icon.textContent=!soundWanted?'🔇':audioReady&&unlocked?'🔊':'🔈';
+  icon.title=label;icon.setAttribute('aria-label',label);icon.setAttribute('aria-pressed',String(soundWanted));
+}
+function resetAudioQueue(){
+  for(const source of audioNodes){try{source.stop();source.disconnect();}catch{}}
+  audioNodes.clear();audioNext=0;audioExpected=null;
+}
+function closeAudio(){
+  clearTimeout(audioRetry);audioRetry=0;
+  const ws=audioSocket;audioSocket=null;audioReady=false;resetAudioQueue();
+  if(ws){try{ws.close();}catch{}}
+  updateSoundUI();
+}
+function openAudio(t){
+  if(!soundWanted||audioCtx?.state!=='running'||!gameActive()||t!==version||audioSocket||audioRetry||audioUnavailable)return;
+  let ws,timer;
+  const failed=()=>{
+    clearTimeout(timer);if(audioSocket!==ws)return;
+    closeAudio();
+    if(t===version&&soundWanted&&gameActive()){
+      if(++audioAttempts>=4){audioUnavailable=true;updateSoundUI();return;}
+      audioRetry=setTimeout(()=>{audioRetry=0;openAudio(t);},Math.min(5000,1000*audioAttempts));
+    }
+  };
+  try{
+    const url=new URL(cloud+endpoint('/audio'));url.protocol='wss:';
+    ws=new WebSocket(url);audioSocket=ws;ws.binaryType='arraybuffer';
+    timer=setTimeout(failed,4500);
+    ws.onopen=()=>{if(t===version&&audioSocket===ws)ws.send(JSON.stringify({key,codec:'adpcm'}));};
+    ws.onmessage=e=>{
+      if(t!==version||audioSocket!==ws||!soundWanted)return;
+      if(typeof e.data==='string'){
+        try{const msg=JSON.parse(e.data);if(msg.ready&&['s16le-stereo','ima-adpcm-stereo'].includes(msg.format)){audioFormat=msg.format;clearTimeout(timer);audioReady=true;audioAttempts=0;updateSoundUI();}}catch{}
+        return;
+      }
+      if(audioReady&&audioCtx?.state==='running'){try{playAudioPacket(e.data);}catch{resetAudioQueue();}}
+    };
+    ws.onerror=failed;ws.onclose=failed;
+  }catch{audioUnavailable=true;closeAudio();}
+}
+const imaSteps=[7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31,34,37,41,45,50,55,60,66,73,80,88,97,107,118,130,143,157,173,190,209,230,253,279,307,337,371,408,449,494,544,598,658,724,796,876,963,1060,1166,1282,1411,1552,1707,1878,2066,2272,2499,2749,3024,3327,3660,4026,4428,4871,5358,5894,6484,7132,7845,8630,9493,10442,11487,12635,13899,15289,16818,18500,20350,22385,24623,27086,29794,32767];
+const imaIndex=[-1,-1,-1,-1,2,4,6,8];
+function decodeADPCM(view,offset,out,predictor,index){
+  for(let i=0;i<out.length;i++){
+    const byte=view.getUint8(offset+(i>>1)),n=i&1?byte&15:byte>>4,step=imaSteps[index];
+    let diff=step>>3;if(n&4)diff+=step;if(n&2)diff+=step>>1;if(n&1)diff+=step>>2;
+    predictor=Math.max(-32768,Math.min(32767,predictor+(n&8?-diff:diff)));
+    index=Math.max(0,Math.min(88,index+imaIndex[n&7]));out[i]=predictor/32768;
+  }
+}
+function playAudioPacket(data){
+  if(!(data instanceof ArrayBuffer)||data.byteLength<12)return;
+  const view=new DataView(data),rate=view.getUint32(0),start=view.getUint32(4);
+  const compressed=audioFormat==='ima-adpcm-stereo';
+  if(compressed&&data.byteLength<18)return;
+  const count=compressed?view.getUint16(8):(data.byteLength-8)/4;
+  const channelBytes=Math.ceil(count/2);
+  if(rate<8000||rate>96000||!Number.isInteger(count)||count<1||count>rate*.06||
+    (compressed&&(data.byteLength!==16+2*channelBytes||view.getUint8(12)>88||view.getUint8(15)>88)))return;
+  const now=audioCtx.currentTime;
+  // Audio can skip after a network stall, but must never build a long delayed queue.
+  if((audioExpected!==null&&start!==audioExpected)||audioNext-now>.095)resetAudioQueue();
+  audioExpected=(start+count)>>>0;
+  const buffer=audioCtx.createBuffer(2,count,rate);
+  const left=buffer.getChannelData(0),right=buffer.getChannelData(1);
+  if(compressed){
+    decodeADPCM(view,16,left,view.getInt16(10),view.getUint8(12));
+    decodeADPCM(view,16+channelBytes,right,view.getInt16(13),view.getUint8(15));
+  }else for(let i=0;i<count;i++){left[i]=view.getInt16(8+i*4,true)/32768;right[i]=view.getInt16(10+i*4,true)/32768;}
+  const source=audioCtx.createBufferSource();source.buffer=buffer;source.connect(audioCtx.destination);
+  const at=audioNext>now+.008?audioNext:now+.030;audioNext=at+count/rate;
+  audioNodes.add(source);source.onended=()=>{audioNodes.delete(source);try{source.disconnect();}catch{}};
+  try{source.start(at);}catch{audioNodes.delete(source);source.disconnect();}
+}
+async function unlockAudio(){
+  if(!soundWanted)return;
+  try{
+    if(!audioCtx){
+      const AC=window.AudioContext||window.webkitAudioContext;if(!AC){audioUnavailable=true;updateSoundUI();return;}
+      audioCtx=new AC({latencyHint:'interactive'});
+      audioCtx.onstatechange=()=>{updateSoundUI();if(audioCtx.state==='running')openAudio(version);};
+    }
+    if(audioCtx.state!=='running')await audioCtx.resume();
+    updateSoundUI();openAudio(version);
+  }catch{updateSoundUI();}
+}
+function toggleSound(){
+  if(!soundWanted){soundWanted=true;audioUnavailable=false;audioAttempts=0;void unlockAudio();}
+  else if(audioUnavailable||audioCtx?.state!=='running'){
+    audioUnavailable=false;audioAttempts=0;closeAudio();void unlockAudio();
+  }else{soundWanted=false;closeAudio();if(audioCtx?.state==='running')void audioCtx.suspend().catch(()=>{});}
+  try{localStorage.setItem('ds-cloud-sound',soundWanted?'on':'off');}catch{}
+  updateSoundUI();
+}
+$('soundToggle').onclick=$('soundOverlay').onclick=toggleSound;
+updateSoundUI();
+function clearDisplay(){if(displayRAF)cancelAnimationFrame(displayRAF);displayRAF=0;if(pendingDisplay){try{pendingDisplay.close();}catch{}pendingDisplay=null;}}
+function closeStream(){
+  const old=streamSocket,decoder=streamDecoder;streamSocket=null;streamDecoder=null;streamReady=false;lastVideoAck=null;clearDisplay();
+  if(decoder){try{decoder.close();}catch{}}
+  if(old){try{old.close();}catch{}}
+}
+async function renderFrame(blob,t,expected=null){
+  if(t!==version)return;
+  if(typeof createImageBitmap==='function'){
+    try{const bmp=await createImageBitmap(blob);
+      try{if(t===version&&(expected?streamSocket===expected:streamMode==='HTTP fallback'&&!streamReady)){drawDSFrame(bmp);lastFrame=Date.now();streamFrames++;}}finally{bmp.close();}
+      return;
+    }catch{}
+  }
+  {
+    const url=URL.createObjectURL(blob);
+    try{const img=new Image();img.src=url;await img.decode();if(t===version&&(expected?streamSocket===expected:streamMode==='HTTP fallback'&&!streamReady)){drawDSFrame(img);lastFrame=Date.now();streamFrames++;}}finally{URL.revokeObjectURL(url);}
+  }
+}
+function streamControl(message){
+  if(!streamReady||!streamSocket||streamSocket.readyState!==WebSocket.OPEN||streamSocket.bufferedAmount>=4096)return false;
+  try{streamSocket.send(JSON.stringify(message));return true;}catch{return false;}
+}
+function targetRate(rate){
+  if(!streamMode.startsWith('H.264')||rate===streamTarget)return;
+  if(pendingRate===rate&&Date.now()-rateSentAt<1500)return;
+  if(streamControl({type:'rate',fps:rate})){pendingRate=rate;rateSentAt=Date.now();}
+}
+function askKeyframe(){if(Date.now()-lastKeyRequest>=250&&streamControl({type:'keyframe'}))lastKeyRequest=Date.now();}
+function adaptiveRate(displayFps,emulatorFps,peerFps){
+  if(!streamMode.startsWith('H.264')||Date.now()-streamStarted<2500)return;
+  const selected=$('videoSpeed').value;
+  if(selected==='60'||selected==='30'){targetRate(Number(selected));return;}
+  const speed=Math.min(Number(emulatorFps),Number(peerFps));if(!Number.isFinite(speed))return;
+  videoAverage=videoAverage===null?displayFps:.35*displayFps+.65*videoAverage;
+  if(streamTarget===60){
+    slowSamples=(speed<53||videoAverage<39||(minimumPing!==null&&pingMs>minimumPing+85))?slowSamples+1:0;goodSamples=0;
+    if(slowSamples>=3&&Date.now()-lastRateChange>3500)targetRate(30);
+  }else{
+    slowSamples=0;goodSamples=(speed>=57&&videoAverage>=26&&(minimumPing===null||pingMs<minimumPing+40))?goodSamples+1:0;
+    if(goodSamples>=6&&Date.now()-lastRateChange>12000)targetRate(60);
+  }
+}
+$('videoSpeed').onchange=()=>{slowSamples=goodSamples=0;videoAverage=null;retried60=false;const v=$('videoSpeed').value;if(v!=='auto')targetRate(Number(v));else targetRate(60);};
+async function openStream(t,preferH264=true,attempt=0){
+  streamMode='connecting';streamReady=false;streamTarget=60;pendingRate=0;streamStarted=Date.now();pingMs=null;minimumPing=null;videoAverage=null;slowSamples=goodSamples=0;retried60=false;lastRateChange=Date.now();
+  let ws,decodeBusy=false,latestJPEG=null,jpegFlow=false,timer=null,fellBack=false,config=null,codecMode='jpeg',waitingKey=true,lastTimestamp=0,firstDecoded=false,flow=false,lastWireSeq=-1;
+  if(preferH264&&typeof VideoDecoder==='function'&&typeof EncodedVideoChunk==='function'){
+    const candidate={codec:'avc1.42C01F',codedWidth:256,codedHeight:384,optimizeForLatency:true,hardwareAcceleration:'prefer-hardware'};
+    try{if((await VideoDecoder.isConfigSupported(candidate)).supported)config=candidate;}catch{}
+    if(!config){delete candidate.hardwareAcceleration;try{if((await VideoDecoder.isConfigSupported(candidate)).supported)config=candidate;}catch{}}
+  }
+  if(t!==version)return;
+  function fallback(){
+    if(fellBack||t!==version)return;
+    fellBack=true;clearTimeout(timer);closeStream();
+    if(attempt<2){streamMode='Reconnecting video';setTimeout(()=>{if(t===version&&!streamSocket)openStream(t,preferH264,attempt+1);},350*(attempt+1));}
+    else{streamMode='HTTP fallback';frameLoop(t);setTimeout(()=>{if(t===version&&streamMode==='HTTP fallback')openStream(t,true);},12000);}
+    sendInput(true);
+  }
+  function jpegFallback(){
+    if(fellBack||t!==version||streamSocket!==ws)return;
+    fellBack=true;clearTimeout(timer);closeStream();openStream(t,false);
+  }
+  function startDecoder(){
+    if(!config)throw Error('H.264 unavailable');
+    const decoder=new VideoDecoder({
+      output:frame=>{
+        if(t!==version||streamSocket!==ws){frame.close();return;}
+        firstDecoded=true;
+        // The compositor will present the latest canvas at the next refresh; don't wait
+        // for another requestAnimationFrame before submitting this decoded frame.
+        try{drawDSFrame(frame);lastFrame=Date.now();streamFrames++;}catch{jpegFallback();}finally{frame.close();}
+      },
+      error:()=>jpegFallback()
+    });
+    streamDecoder=decoder;decoder.configure(config);waitingKey=true;firstDecoded=false;
+    setTimeout(()=>{if(!firstDecoded&&codecMode==='h264'&&streamDecoder===decoder)jpegFallback();},5000);
+  }
+  try{
+    const url=new URL(cloud+endpoint('/stream'));url.protocol='wss:';
+    ws=new WebSocket(url);streamSocket=ws;ws.binaryType='arraybuffer';
+    timer=setTimeout(fallback,5000);
+    ws.onopen=()=>{if(t===version&&streamSocket===ws)ws.send(JSON.stringify({key,codec:config?'h264':'jpeg',flow:1,fresh:1}));};
+    ws.onmessage=async event=>{
+      if(t!==version||streamSocket!==ws)return;
+      if(typeof event.data==='string'){
+        let msg;try{msg=JSON.parse(event.data);}catch{return;}
+        if(typeof msg.pong==='number'){const ms=Math.max(0,Math.round(performance.now()-msg.pong));pingMs=pingMs===null?ms:Math.round(.4*ms+.6*pingMs);minimumPing=minimumPing===null?ms:Math.min(minimumPing,ms);return;}
+        if(msg.rate===30||msg.rate===60){streamTarget=msg.rate;pendingRate=0;videoAverage=null;slowSamples=goodSamples=0;lastRateChange=Date.now();return;}
+        if(msg.ready||msg.codec){
+          try{
+            if(msg.codec==='h264'){
+              codecMode='h264';flow=msg.flow===1;lastWireSeq=-1;startDecoder();streamMode='H.264 / WebSocket';
+            }else{
+              const old=streamDecoder;streamDecoder=null;clearDisplay();if(old){try{old.close();}catch{}}
+              codecMode='jpeg';jpegFlow=msg.jpegFlow===1;lastVideoAck=null;streamMode='JPEG / WebSocket';
+            }
+            clearTimeout(timer);streamReady=true;streamStarted=Date.now();sendInput(true);
+            if(codecMode==='h264'&&$('videoSpeed').value==='30')targetRate(30);
+          }catch{jpegFallback();}
+        }
+        return;
+      }
+      if(!streamReady)return;
+      if(codecMode==='h264'){
+        const decoder=streamDecoder;if(!decoder||decoder.state!=='configured')return;
+        try{
+          const packet=new Uint8Array(event.data),header=flow?5:1;if(packet.length<=header)return;
+          const keyframe=packet[0]===1;
+          let gap=false;
+          if(flow){const seq=new DataView(event.data).getUint32(1);gap=lastWireSeq>=0&&seq!==lastWireSeq+1;lastWireSeq=seq;lastVideoAck=seq;streamControl({type:'video_ack',seq});}
+          if(decoder.decodeQueueSize>=4||gap){decoder.reset();decoder.configure(config);waitingKey=true;clearDisplay();if(!keyframe)askKeyframe();}
+          if(waitingKey&&!keyframe){askKeyframe();return;}
+          waitingKey=false;lastTimestamp=Math.max(lastTimestamp+1,Math.round(performance.now()*1000));
+          decoder.decode(new EncodedVideoChunk({type:keyframe?'key':'delta',timestamp:lastTimestamp,duration:16667,data:packet.subarray(header)}));
+        }catch{jpegFallback();}
+      }else{
+        // New servers wrap JPEG frames in a sequence header for bounded in-flight video.
+        if(jpegFlow){if(event.data.byteLength<=4)return;const seq=new DataView(event.data).getUint32(0);lastVideoAck=seq;streamControl({type:'video_ack',seq});latestJPEG=event.data.slice(4);}
+        else latestJPEG=event.data;
+        if(decodeBusy)return;decodeBusy=true;
+        try{while(latestJPEG&&t===version&&streamSocket===ws){
+          const bytes=latestJPEG;latestJPEG=null;
+          try{await renderFrame(new Blob([bytes],{type:'image/jpeg'}),t,ws);}catch{}
+        }}finally{decodeBusy=false;latestJPEG=null;}
+      }
+    };
+    ws.onerror=fallback;ws.onclose=fallback;
+  }catch{fallback();}
+}
+async function frameLoop(t){
+  if(t!==version||!key||streamReady||streamMode!=='HTTP fallback')return;let delayed=false;
+  try{const res=await api(endpoint('/frame'));if(t!==version||streamMode!=='HTTP fallback')return;
+    if(res.status===200)await renderFrame(await res.blob(),t);
+  }catch(e){if(t!==version)return;if(e.status===404||e.status===403){end('Room expired or cloud restarted. Create a new room.');return;}delayed=true;}
+  if(t===version&&!streamReady&&streamMode==='HTTP fallback')setTimeout(()=>frameLoop(t),delayed?250:20);
+}
+async function poll(t){
+  if(t!==version||!key)return;
+  try{const d=await (await api(endpoint('/status'))).json();if(t!==version)return;const s=d.stats||{},p=d.peer||{},capacity=d.capacity||2,connected=d.connected??(d.guest?2:1);
+    const players=Array.isArray(d.players)?d.players:[{player:d.player,stats:s},{player:d.player===1?2:1,stats:p}];
+    const bad=players.find(p=>p.stats?.event==='error');
+    if(d.stopped||bad){end('Cloud emulator stopped: '+(bad?.stats?.message||'session ended'));return;}
+    const ready=s.event==='stats'||s.event==='linked';
+    const instruction=roomMode==='download'?(role==='host'?'Open Multiplayer in the game and create the group.':'On the DS menu, tap DS Download Play and select the host game.'):'Open multiplayer in the game.';
+    if(roomMode==='wfc'){status(ready?('Nintendo WFC · '+connected+'/'+capacity+' virtual consoles. Open Nintendo WFC / Friends inside the game. A physical DS joins using its in-game friend code.'):'Starting WFC console…');}
+    else status(ready?('Player '+d.player+' · '+connected+'/'+capacity+' connected. '+(connected===capacity?'All players ready. '+instruction:role==='host'?'Share the private invite.':'Waiting for other players.')):'Starting cloud emulator…');
+    const elapsed=(Date.now()-streamSample)/1000,displayFps=elapsed>0?Math.round(streamFrames/elapsed):0;streamFrames=0;streamSample=Date.now();
+    if(streamReady){streamControl({type:'ping',id:Math.round(performance.now())});if(lastVideoAck!==null)streamControl({type:'video_ack',seq:lastVideoAck});}
+    const emulatorRates=players.map(p=>Number(p.stats?.fps)).filter(Number.isFinite);
+    if(s.event==='stats'&&emulatorRates.length)adaptiveRate(displayFps,s.fps,Math.min(...emulatorRates));
+    $('stats').textContent='Your console: '+(s.fps??'—')+' FPS · Room slowest: '+(emulatorRates.length?Math.min(...emulatorRates):'—')+' FPS · Video: '+displayFps+' FPS ('+streamMode+(streamMode.startsWith('H.264')?', target '+streamTarget:'')+')'+(pingMs!==null?' · Ping: '+pingMs+' ms':'')+' · '+(controlReady?(controlLatency===null?'Controls connected':'Control RTT: '+controlLatency+' ms'):(streamReady?'Controls: video socket':'Controls: HTTP fallback'))+'\n'+players.map(p=>'P'+p.player+': '+(p.stats?.fps??'—')+' FPS').join(' · ')+ (roomMode==='wfc'?' · WFC connection status is shown in game.':' · DS packets sent / received: '+(s.sent??0)+' / '+(s.received??0))+(lastFrame&&Date.now()-lastFrame>1500?'\nVideo delayed — check internet connection.':'');
+  }catch(e){if(t!==version)return;if(e.status===404||e.status===403){end('Room expired or cloud restarted.');return;}status('Cloud connection interrupted. Retrying…');}
+  if(t===version)setTimeout(()=>poll(t),1000);
+}
+function controlsMask(){let mask=keyboard|pad;for(const n of pointers.values())mask|=n;return mask&4095;}
+function resetControls(){keyboard=pad=0;keysDown.clear();pointers.clear();contacts.clear();touchId=null;touch=false;x=y=0;dirty=true;urgentDirty=true;lastInput='';if(inputRAF){cancelAnimationFrame(inputRAF);inputRAF=0;}document.querySelectorAll('[data-bit].active').forEach(b=>b.classList.remove('active'));}
+function releaseTouches(){if(!pointers.size&&touchId===null)return;pointers.clear();contacts.clear();touchId=null;touch=false;changed(true);highlightButtons();}
+function closeControls(){
+  const ws=controlSocket;controlSocket=null;controlReady=false;controlLatency=null;inputTimes.clear();
+  if(ws){try{ws.close();}catch{}}
+}
+function openControls(t,attempt=0){
+  if(t!==version||!key||!role)return;
+  closeControls();
+  let ws,timer,failed=false;
+  function failure(){
+    if(failed||t!==version||controlSocket!==ws)return;
+    failed=true;clearTimeout(timer);closeControls();sendInput(true);
+    setTimeout(()=>{if(t===version&&!controlSocket)openControls(t,Math.min(attempt+1,5));},Math.min(1000*(attempt+1),5000));
+  }
+  try{
+    const url=new URL(cloud+endpoint('/controls'));url.protocol='wss:';
+    ws=new WebSocket(url);controlSocket=ws;
+    timer=setTimeout(failure,3500);
+    ws.onopen=()=>{if(t===version&&controlSocket===ws)ws.send(JSON.stringify({key}));};
+    ws.onmessage=e=>{
+      if(t!==version||controlSocket!==ws||typeof e.data!=='string')return;
+      let msg;try{msg=JSON.parse(e.data);}catch{return;}
+      if(msg.ready===true){clearTimeout(timer);controlReady=true;sendInput(true);return;}
+      if(Number.isSafeInteger(msg.ack)&&inputTimes.has(msg.ack)){
+        const ms=Math.max(0,Math.round(performance.now()-inputTimes.get(msg.ack)));
+        controlLatency=controlLatency===null?ms:Math.round(.35*ms+.65*controlLatency);
+        for(const seq of inputTimes.keys()){if(seq<=msg.ack)inputTimes.delete(seq);}
+      }
+    };
+    ws.onerror=failure;ws.onclose=failure;
+  }catch{if(!ws){controlSocket=null;sendInput(true);}else failure();}
+}
+function scheduleInputRetry(){
+  if(inputRetry)return;
+  const t=version;inputRetry=setTimeout(()=>{inputRetry=0;if(t===version&&dirty)sendInput(false,urgentDirty);},16);
+}
+async function sendInput(force=false,urgent=false){
+  if(!key||!role||busy)return;
+  const t=version,state={mask:controlsMask(),x,y,touch},snapshot=JSON.stringify(state);
+  if(!force&&!dirty&&lastInput===snapshot)return;
+  urgent=urgent||urgentDirty;
+  const control=controlReady&&controlSocket?.readyState===WebSocket.OPEN?controlSocket:null;
+  const video=streamReady&&streamSocket?.readyState===WebSocket.OPEN?streamSocket:null;
+  const oldest=inputTimes.values().next().value,stalled=oldest!==undefined&&performance.now()-oldest>Math.max(180,(controlLatency||60)*2.5);
+  const probing=stalled&&performance.now()-lastControlProbe>600;
+  const candidates=stalled&&!probing?[video,control]:[control,video];
+  for(const ws of candidates){
+    if(!ws||ws.bufferedAmount>256)continue;
+    const seq=++inputSequence;
+    try{
+      ws.send(JSON.stringify({...state,seq}));
+      if(ws===controlSocket){lastControlProbe=performance.now();inputTimes.set(seq,lastControlProbe);if(inputTimes.size>40)inputTimes.delete(inputTimes.keys().next().value);}
+      dirty=urgentDirty=false;lastInput=snapshot;lastInputAt=performance.now();return;
+    }catch{}
+  }
+  // An edge (both press AND release) can use a fresh HTTP request if sockets are congested.
+  // Sequence numbers guarantee late retransmissions cannot re-hold a released button.
+  if(((control||video)||inputBusy)&&(!urgent||performance.now()-lastHttpEdge<35)){dirty=true;scheduleInputRetry();return;}
+  lastHttpEdge=performance.now();
+  const ownBusy=!inputBusy;inputBusy=true;dirty=urgentDirty=false;lastInput=snapshot;lastInputAt=performance.now();
+  try{await api(endpoint('/input'),{...json({...state,seq:++inputSequence}),keepalive:urgent});}
+  catch{if(t===version){dirty=true;urgentDirty||=urgent;scheduleInputRetry();}}
+  finally{if(t===version&&ownBusy){inputBusy=false;if(dirty)scheduleInputRetry();}}
+}
+function changed(edge=true){
+  dirty=true;urgentDirty||=edge;
+  if(edge){if(inputRAF){cancelAnimationFrame(inputRAF);inputRAF=0;}sendInput(false,true);}
+  else if(!inputRAF)inputRAF=requestAnimationFrame(()=>{inputRAF=0;sendInput();});
+}
+const kb={ArrowUp:4,ArrowDown:5,ArrowLeft:6,ArrowRight:7,KeyX:8,KeyZ:0,KeyA:9,KeyS:1,KeyQ:10,KeyW:11,Enter:3,ShiftLeft:2,ShiftRight:2};
+function gameActive(){return !!role&&!busy&&!$('play').hidden&&!document.hidden;}
+function refreshKeyboard(){let m=0;for(const k of keysDown)m|=1<<kb[k];if(m!==keyboard){keyboard=m;changed(true);highlightButtons();}}
+window.addEventListener('keydown',e=>{if(!gameActive()||!(e.code in kb)||e.target?.matches?.('input,select,textarea'))return;e.preventDefault();if(e.repeat)return;keysDown.add(e.code);refreshKeyboard();});
+window.addEventListener('keyup',e=>{if(e.code in kb){keysDown.delete(e.code);refreshKeyboard();if(gameActive()&&!e.target?.matches?.('input,select,textarea'))e.preventDefault();}});
+const buttons=[...document.querySelectorAll('[data-bit]')];
+function highlightButtons(){const mask=controlsMask();for(const b of buttons)b.classList.toggle('active',!!(mask&(1<<+b.dataset.bit)));}
+function maskAt(group,px,py,initial=null){
+  if(!group)return 0;
+  const r=group.getBoundingClientRect();
+  if(px<r.left-6||px>r.right+6||py<r.top-6||py>r.bottom+6)return 0;
+  if(group.classList.contains('cross')){
+    const dx=(px-(r.left+r.width/2))/(r.width/2),dy=(py-(r.top+r.height/2))/(r.height/2);
+    return (dx<-.30?1<<6:dx>.30?1<<7:0)|(dy<-.30?1<<4:dy>.30?1<<5:0);
+  }
+  const target=initial||document.elementFromPoint(px,py)?.closest('[data-bit]');
+  if(target&&group.contains(target))return 1<<+target.dataset.bit;
+  // A little tolerance for a thumb drifting just off a circular button.
+  for(const b of group.querySelectorAll('[data-bit]')){
+    const q=b.getBoundingClientRect();
+    if(px>=q.left-5&&px<=q.right+5&&py>=q.top-5&&py<=q.bottom+5)return 1<<+b.dataset.bit;
+  }
+  return 0;
+}
+function pressContact(id,target,px,py){
+  if(!gameActive()||contacts.has(id))return false;
+  const b=target.closest?.('[data-bit]'),cross=target.closest?.('.cross'),group=b?.closest('.face')||cross||b?.closest('.control-side');
+  if(!group)return false;
+  const mask=b&&!cross?1<<+b.dataset.bit:maskAt(group,px,py,b);
+  contacts.set(id,{group,button:b?.classList.contains('small-control')?b:null});pointers.set(id,mask);changed(true);highlightButtons();return true;
+}
+function moveContact(id,px,py){
+  const contact=contacts.get(id);if(!contact)return false;
+  let mask;
+  if(contact.button){const r=contact.button.getBoundingClientRect();mask=px>=r.left-9&&px<=r.right+9&&py>=r.top-9&&py<=r.bottom+9?1<<+contact.button.dataset.bit:0;}
+  else mask=maskAt(contact.group,px,py);
+  if(mask!==(pointers.get(id)||0)){pointers.set(id,mask);changed(true);highlightButtons();}
+  return true;
+}
+function releaseContact(id){
+  const contact=contacts.delete(id),had=pointers.delete(id);
+  if(touchId===id){touchId=null;touch=false;changed(true);return true;}
+  if(had){changed(true);highlightButtons();}
+  return contact;
+}
+function touchPoint(px,py){
+  const r=canvas.getBoundingClientRect();if(!r.width||!r.height)return;
+  const fx=(px-r.left)/r.width,fy=(py-r.top)/r.height;
+  const lx=wideLayout?fx*2-1:fx,ly=wideLayout?fy:fy*2-1;
+  const inside=lx>=0&&lx<=1&&ly>=0&&ly<=1;
+  const nx=Math.round(Math.max(-1,Math.min(1,lx*2-1))*32767),ny=Math.round(Math.max(0,Math.min(1,ly))*32767);
+  if(x===nx&&y===ny&&touch===inside)return;
+  const edge=touch!==inside;x=nx;y=ny;touch=inside;changed(edge);
+}
+function startStylus(id,px,py){
+  if(!gameActive()||touchId!==null)return false;
+  const r=canvas.getBoundingClientRect();
+  if(wideLayout?px<r.left+r.width/2:py<r.top+r.height/2)return false;
+  touchId=id;touchPoint(px,py);return true;
+}
+// Use one pointer event path, including iPhone multi-touch. Capture every contact independently.
+const stage=$('stage'),pointerId=e=>'p:'+e.pointerId,touchKey=t=>'t:'+t.identifier;
+function startContact(id,target,px,py){if(soundWanted&&!audioUnavailable&&audioCtx?.state!=='running')void unlockAudio();return target===canvas?startStylus(id,px,py):pressContact(id,target,px,py);}
+if('PointerEvent' in window){
+  stage.addEventListener('pointerdown',e=>{if(e.pointerType==='mouse'&&e.button!==0)return;if(startContact(pointerId(e),e.target,e.clientX,e.clientY)){e.preventDefault();try{stage.setPointerCapture(e.pointerId);}catch{}}},{passive:false});
+  window.addEventListener('pointermove',e=>{const id=pointerId(e);if(touchId===id)touchPoint(e.clientX,e.clientY);else moveContact(id,e.clientX,e.clientY);},true);
+  for(const n of ['pointerup','pointercancel','lostpointercapture'])window.addEventListener(n,e=>releaseContact(pointerId(e)),true);
+}else{
+  // Fallback for legacy browsers without Pointer Events.
+  stage.addEventListener('touchstart',e=>{let handled=false;for(const t of Array.from(e.changedTouches||[]))handled=startContact(touchKey(t),t.target,t.clientX,t.clientY)||handled;if(handled)e.preventDefault();},{passive:false});
+  window.addEventListener('touchmove',e=>{let handled=false;for(const t of Array.from(e.changedTouches||[])){const id=touchKey(t);if(touchId===id){touchPoint(t.clientX,t.clientY);handled=true;}else handled=moveContact(id,t.clientX,t.clientY)||handled;}if(handled)e.preventDefault();},{passive:false,capture:true});
+  for(const n of ['touchend','touchcancel'])window.addEventListener(n,e=>{let handled=false;for(const t of Array.from(e.changedTouches||[]))handled=releaseContact(touchKey(t))||handled;const present=new Set(Array.from(e.touches||[],touchKey));for(const id of [...contacts.keys(),touchId])if(id&&!present.has(id))handled=releaseContact(id)||handled;if(handled&&e.cancelable)e.preventDefault();},{passive:false,capture:true});
+}
+stage.addEventListener('contextmenu',e=>e.preventDefault());
+function allReleased(){resetControls();changed(true);}
+window.addEventListener('blur',()=>{focusActive=false;allReleased();});window.addEventListener('focus',()=>{focusActive=true;});
+window.addEventListener('pagehide',()=>{allReleased();closeAudio();});
+document.addEventListener('visibilitychange',()=>{if(document.hidden){allReleased();closeAudio();}else{focusActive=true;void unlockAudio();}});
+function updateController(present){
+  if(present===controllerPresent)return;
+  controllerPresent=present;releaseTouches();
+  if(present){autoImmersive=!immersive;if(autoImmersive)enterFullscreen(false);else applyLayout();}
+  else{pad=0;changed(true);highlightButtons();if(autoImmersive)exitFullscreen();else applyLayout();}
+}
+function gamepad(){
+  let m=0,g=null;
+  try{g=[...(navigator.getGamepads?.()||[])].find(p=>p?.connected&&p.mapping==='standard')||null;}catch{}
+  const active=gameActive(),automatic=$('controllerMode').value==='auto';
+  updateController(!!g&&active&&automatic);
+  if(g&&active&&focusActive){
+    // Match physical positions, not the reversed Nintendo/Xbox button labels.
+    const map={0:0,1:8,2:1,3:9,4:10,5:11,8:2,9:3,12:4,13:5,14:6,15:7};
+    for(const [b,bit] of Object.entries(map))if(g.buttons[b]?.pressed)m|=1<<bit;
+    if(g.axes[0]<-.42)m|=1<<6;if(g.axes[0]>.42)m|=1<<7;if(g.axes[1]<-.42)m|=1<<4;if(g.axes[1]>.42)m|=1<<5;
+  }
+  if(m!==pad){pad=m;changed(true);highlightButtons();}
+  requestAnimationFrame(gamepad);
+}
+requestAnimationFrame(gamepad);
+// Send edges immediately, refresh held input to satisfy the server watchdog,
+// but avoid flooding the low-latency channel with repeated neutral snapshots.
+setInterval(()=>{const elapsed=performance.now()-lastInputAt;if(dirty)sendInput(false,urgentDirty);else if(elapsed>((controlsMask()||touch)?75:1000))sendInput(true);},25);
+const invite=parseInvite(location.hash);if(invite)$('joinCode').value=invite.code+'.'+invite.secret;
+// The game library may be blocked by Safari; do not delay authentication or button handlers.
+update();
+void readLibrary();
+void ensureAuth().then(()=>{
+  if(!role&&!busy&&$('status').textContent==='Connecting to Firebase…')status(!cloudReady?'Cloud server is not deployed/configured yet. Follow the setup instructions.':invite?'Private invite ready. Select Join room.':'Firebase ready. Create or join a private room.');
+  update();
+}).catch(e=>{if(!role&&!busy)status('Firebase sign-in: '+e.message+' You can press Create private room or Join room to retry.');update();});

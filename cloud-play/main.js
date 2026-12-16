@@ -11,7 +11,7 @@ let cloudReady=false;
 try{const u=new URL(cloud);cloudReady=u.protocol==='https:'&&u.pathname==='/'&&!u.username&&!u.password&&!u.search&&!u.hash;}catch{}
 let authInstance,authPending;let user,library,games=[],file=null,role=null,key='',code='',busy=false,version=0,inputBusy=false,dirty=true,lastInput='',lastFrame=0;
 let selection=0;const canvas=$('screen'),ctx=canvas.getContext('2d',{alpha:false});ctx.imageSmoothingEnabled=false;
-let wideLayout=false,immersive=false,nativeFullscreen=false,roomMode='cartridge';
+let wideLayout=false,immersive=false,nativeFullscreen=false,roomMode='cartridge',roomCapacity=2;
 const SYSTEM_FILES=[['bios7','bios7.bin',[16384]],['bios9','bios9.bin',[4096]],['firmware','firmware.bin',[262144,524288]]];
 const topScreen=$('topScreen'),bottomScreen=$('bottomScreen'),topCtx=topScreen.getContext('2d',{alpha:false}),bottomCtx=bottomScreen.getContext('2d',{alpha:false});
 topCtx.imageSmoothingEnabled=bottomCtx.imageSmoothingEnabled=false;
@@ -24,7 +24,7 @@ let pendingDisplay=null,displayRAF=0,streamTarget=60,pendingRate=0,rateSentAt=0,
 function update(){
   // Keep buttons actionable so missing requirements show an explanation rather than a dead control.
   $('host').disabled=busy||!!role;$('join').disabled=busy||!!role;
-  $('game').disabled=busy||!!role;$('file').disabled=busy||!!role;$('joinCode').disabled=busy||!!role;$('playerCount').disabled=busy||!!role;$('playMode').disabled=busy||!!role;for(const [id] of SYSTEM_FILES)$(id).disabled=busy||!!role;
+  $('game').disabled=busy||!!role;$('file').disabled=busy||!!role;$('joinCode').disabled=busy||!!role;$('playerCount').disabled=busy||!!role;$('playMode').disabled=busy||!!role;$('wfcAccess').disabled=busy||!!role;for(const [id] of SYSTEM_FILES)$(id).disabled=busy||!!role;
 }
 function deadline(p,ms,message){let timer;return Promise.race([p,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error(message)),ms);})]).finally(()=>clearTimeout(timer));}
 function rec(k){return deadline(new Promise((resolve,reject)=>{if(!library)return reject(Error('Library unavailable'));const r=library.transaction('roms','readonly').objectStore('roms').get(k);r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);}),7000,'Local game library did not respond. Select the .nds file directly.');}
@@ -42,7 +42,14 @@ async function readLibrary(){
     for(const g of games){const o=document.createElement('option');o.value=g.sha256;o.textContent=g.name;$('game').append(o);}
   }catch{}
 }
-function setPlayMode(mode){$('playMode').value=mode;$('downloadFiles').hidden=mode!=='download';}
+function setPlayMode(mode){
+  const wasWfc=!$('wfcSetup').hidden,isWfc=mode==='wfc';
+  $('playMode').value=mode;$('downloadFiles').hidden=mode!=='download';$('wfcSetup').hidden=!isWfc;
+  const solo=$('playerCount').querySelector('option[value="1"]');solo.disabled=!isWfc;solo.hidden=!isWfc;
+  $('countLabel').textContent=isWfc?'Virtual consoles (physical DS players join in game)':'Total players';
+  if(isWfc&&!wasWfc)$('playerCount').value='1';else if(!isWfc&&$('playerCount').value==='1')$('playerCount').value='2';
+  $('host').textContent=isWfc?'Start WFC session':'Create private room';
+}
 $('playMode').onchange=()=>setPlayMode($('playMode').value);
 async function suggestDownload(game,seq,name=''){
   // Mario Party DS has game code A8T + region. Never switch selection after another file is picked.
@@ -52,7 +59,7 @@ async function suggestDownload(game,seq,name=''){
   setPlayMode('download');status('Mario Party DS uses Download Play. Select your own three DS system files below.');
 }
 $('game').onchange=async()=>{const seq=++selection;file=null;$('file').value='';update();try{const k=$('game').value;if(!k)return;const f=await rec(k);if(seq!==selection)return;if(!(f instanceof Blob)||!f.size)throw Error('Game file not found. Select it manually.');file=f;if(user&&cloudReady)status('Game selected.');if($('playMode').value==='download')setPlayMode('cartridge');void suggestDownload(f,seq,games.find(g=>g.sha256===k)?.name||'');}catch(e){status(e.message);}finally{update();}};
-$('file').onchange=()=>{selection++;const f=$('file').files[0];file=f&&f.size?f:null;$('game').value='';if(file)status('Game selected: '+f.name+'.');else status('Select your .nds game file.');setPlayMode('cartridge');if(file)void suggestDownload(file,selection,f.name);update();};
+$('file').onchange=()=>{selection++;const f=$('file').files[0];file=f&&f.size?f:null;$('game').value='';if(file)status('Game selected: '+f.name+'.');else status('Select your .nds game file.');if($('playMode').value!=='wfc')setPlayMode('cartridge');if(file)void suggestDownload(file,selection,f.name);update();};
 for(const [id,name,sizes] of SYSTEM_FILES)$(id).onchange=()=>{const selected=$(id).files[0];if(!selected){status('Select '+name+'.');return;}if(!sizes.includes(selected.size)){status(name+' has '+selected.size.toLocaleString()+' bytes; expected '+sizes.map(n=>n.toLocaleString()).join(' or ')+' bytes.');return;}status(name+' selected ('+selected.size.toLocaleString()+' bytes).');};
 async function api(endpoint,opts={},firebase=false){
   if(!cloudReady)throw Error('Cloud service URL has not been configured');
@@ -70,16 +77,22 @@ function display(){
   $('play').hidden=true;$('stats').textContent='Starting cloud emulator…';resetControls();applyLayout();
 }
 function play(t){
-  active(t);busy=false;inputSequence=0;inputBusy=false;lastInputAt=0;$('play').hidden=false;$('playInvite').hidden=role!=='host';update();applyLayout();lastFrame=0;streamFrames=0;streamSample=Date.now();openControls(t);openStream(t);poll(t);
+  active(t);busy=false;inputSequence=0;inputBusy=false;lastInputAt=0;$('play').hidden=false;$('playInvite').hidden=role!=='host'||roomCapacity<2;if(roomCapacity===1)$('room').hidden=true;update();applyLayout();lastFrame=0;streamFrames=0;streamSample=Date.now();openControls(t);openStream(t);poll(t);
 }
 async function host(){
   if(busy||role)return;
   if(!cloudReady){status('Cloud server is not configured.');return;}
   // Some mobile pickers restore a FileList without delivering a change event.
   const picked=$('file').files[0];if(picked&&picked.size){if(!/\.nds$/i.test(picked.name)){status('Select a DS game ending in .nds. Selected: '+picked.name);return;}file=picked;}
-  if(!file){status('Select Mario Party DS (the .nds game) above, not just the BIOS and firmware files.');return;}
+  if(!file){status('Select your .nds game above, not just the system files.');return;}
   if(file.size<512||file.size>128*1024*1024){status('Choose a DS game file up to 128 MB. Selected file: '+file.size.toLocaleString()+' bytes.');return;}
   const mode=$('playMode').value;
+  const wfcCode=mode==='wfc'?$('wfcAccess').value:'';
+  if(mode==='wfc'){
+    if(wfcCode.length<20){status('Enter the private WFC access code configured in Railway (at least 20 characters).');return;}
+    try{const header=new Uint8Array(await file.slice(12,16).arrayBuffer());if(String.fromCharCode(...header).startsWith('A8T')){status('Mario Party DS uses Download Play, not Nintendo WFC. Choose a WFC-enabled game such as Mario Kart DS.');return;}}catch{}
+    if(busy||role)return;
+  }
   const systemFiles=mode==='download'?SYSTEM_FILES.map(([id,name,sizes])=>({name,sizes,file:$(id).files[0]})):[];
   for(const part of systemFiles){if(!part.file){status('Select '+part.name+' before creating a Download Play room.');return;}if(!part.sizes.includes(part.file.size)){status(part.name+' has '+part.file.size.toLocaleString()+' bytes; expected '+part.sizes.map(n=>n.toLocaleString()).join(' or ')+' bytes. Choose the correct backup.');return;}}
   role='host';roomMode=mode;busy=true;const t=++version;update();display();
@@ -87,10 +100,11 @@ async function host(){
     status('Signing in to Firebase…');await ensureAuth();active(t);
     status('Starting cloud service…');
     const players=Number($('playerCount').value);
-    const result=await (await api('/api/rooms',json({size:file.size,players,mode}),true)).json();
+    const result=await (await api('/api/rooms',json({size:file.size,players,mode,...(mode==='wfc'?{wfcCode}:{})}),true)).json();
+    if(mode==='wfc')$('wfcAccess').value='';
     active(t);code=result.code;key=result.key;
-    const capacity=result.capacity||2;if(capacity!==players)throw Error('The cloud still has the old two-player server. Wait for its deployment.');
-    if(mode==='download'&&result.mode!=='download')throw Error('The cloud server has not deployed Download Play yet.');
+    const capacity=result.capacity||2;roomCapacity=capacity;if(capacity!==players)throw Error('The cloud has not deployed the selected console count. Wait for its deployment.');
+    if(mode!=='cartridge'&&result.mode!==mode)throw Error('The cloud server has not deployed '+(mode==='wfc'?'Nintendo WFC':'Download Play')+' yet.');
     for(const part of systemFiles){
       status('Uploading private DS system file: '+part.name);
       await api(endpoint('/system/'+part.name),{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:part.file});active(t);
@@ -104,7 +118,7 @@ async function host(){
     }
     status('Booting '+capacity+' DS consoles…');await api(endpoint('/start'),{method:'POST'});active(t);
     const link=new URL(location.href);link.hash='room='+code+'.'+result.invite;link.search='';$('roomLink').value=link.href;$('copy').disabled=false;
-    status('Private room ready. Share the same invite with up to '+(capacity-1)+' other players.');
+    status(mode==='wfc'?'WFC console ready. Open Nintendo WFC in your game; use friend codes with the physical DS.':'Private room ready. Share the same invite with up to '+(capacity-1)+' other players.');
     play(t);
   }catch(e){if(t===version)await end('Could not host: '+e.message);}
 }
@@ -117,7 +131,7 @@ async function join(){
   try{
     status('Signing in to Firebase…');await ensureAuth();active(t);
     status('Connecting to your private cloud console…');
-    const result=await (await api(endpoint('/join'),json({invite:invite.secret}),true)).json();active(t);key=result.key;roomMode=result.mode||'cartridge';
+    const result=await (await api(endpoint('/join'),json({invite:invite.secret}),true)).json();active(t);key=result.key;roomMode=result.mode||'cartridge';roomCapacity=result.capacity||2;
     $('roomLink').value=location.origin+location.pathname+'#room='+code+'.'+invite.secret;
     play(t);
   }catch(e){if(t===version)await end('Could not join: '+e.message);}
@@ -125,7 +139,7 @@ async function join(){
 async function end(message='Left room.'){
   const oldKey=key,oldCode=code;
   version++;closeControls();closeStream();role=null;key='';code='';busy=false;inputBusy=false;
-  exitFullscreen();resetControls();$('play').hidden=true;applyLayout();roomMode='cartridge';$('room').hidden=true;$('setup').hidden=false;status(message);update();
+  exitFullscreen();resetControls();$('play').hidden=true;applyLayout();roomMode='cartridge';roomCapacity=2;$('room').hidden=true;$('setup').hidden=false;status(message);update();
   if(oldKey&&oldCode){try{await fetch(cloud+'/api/rooms/'+oldCode,{method:'DELETE',headers:{Authorization:'Bearer '+oldKey},cache:'no-store',referrerPolicy:'no-referrer'});}catch{}}
 }
 $('host').onclick=host;$('join').onclick=join;$('leave').onclick=()=>end();$('playLeave').onclick=()=>end();
@@ -344,12 +358,13 @@ async function poll(t){
     if(d.stopped||bad){end('Cloud emulator stopped: '+(bad?.stats?.message||'session ended'));return;}
     const ready=s.event==='stats'||s.event==='linked';
     const instruction=roomMode==='download'?(role==='host'?'Open Multiplayer in the game and create the group.':'On the DS menu, tap DS Download Play and select the host game.'):'Open multiplayer in the game.';
-    status(ready?('Player '+d.player+' · '+connected+'/'+capacity+' connected. '+(connected===capacity?'All players ready. '+instruction:role==='host'?'Share the private invite.':'Waiting for other players.')):'Starting cloud emulator…');
+    if(roomMode==='wfc'){status(ready?('Nintendo WFC · '+connected+'/'+capacity+' virtual consoles. Open Nintendo WFC / Friends inside the game. A physical DS joins using its in-game friend code.'):'Starting WFC console…');}
+    else status(ready?('Player '+d.player+' · '+connected+'/'+capacity+' connected. '+(connected===capacity?'All players ready. '+instruction:role==='host'?'Share the private invite.':'Waiting for other players.')):'Starting cloud emulator…');
     const elapsed=(Date.now()-streamSample)/1000,displayFps=elapsed>0?Math.round(streamFrames/elapsed):0;streamFrames=0;streamSample=Date.now();
     if(streamReady){streamControl({type:'ping',id:Math.round(performance.now())});if(lastVideoAck!==null)streamControl({type:'video_ack',seq:lastVideoAck});}
     const emulatorRates=players.map(p=>Number(p.stats?.fps)).filter(Number.isFinite);
     if(s.event==='stats'&&emulatorRates.length)adaptiveRate(displayFps,s.fps,Math.min(...emulatorRates));
-    $('stats').textContent='Your console: '+(s.fps??'—')+' FPS · Room slowest: '+(emulatorRates.length?Math.min(...emulatorRates):'—')+' FPS · Video: '+displayFps+' FPS ('+streamMode+(streamMode.startsWith('H.264')?', target '+streamTarget:'')+')'+(pingMs!==null?' · Ping: '+pingMs+' ms':'')+' · '+(controlReady?(controlLatency===null?'Controls connected':'Control RTT: '+controlLatency+' ms'):(streamReady?'Controls: video socket':'Controls: HTTP fallback'))+'\n'+players.map(p=>'P'+p.player+': '+(p.stats?.fps??'—')+' FPS').join(' · ')+' · DS packets sent / received: '+(s.sent??0)+' / '+(s.received??0)+(lastFrame&&Date.now()-lastFrame>1500?'\nVideo delayed — check internet connection.':'');
+    $('stats').textContent='Your console: '+(s.fps??'—')+' FPS · Room slowest: '+(emulatorRates.length?Math.min(...emulatorRates):'—')+' FPS · Video: '+displayFps+' FPS ('+streamMode+(streamMode.startsWith('H.264')?', target '+streamTarget:'')+')'+(pingMs!==null?' · Ping: '+pingMs+' ms':'')+' · '+(controlReady?(controlLatency===null?'Controls connected':'Control RTT: '+controlLatency+' ms'):(streamReady?'Controls: video socket':'Controls: HTTP fallback'))+'\n'+players.map(p=>'P'+p.player+': '+(p.stats?.fps??'—')+' FPS').join(' · ')+ (roomMode==='wfc'?' · WFC connection status is shown in game.':' · DS packets sent / received: '+(s.sent??0)+' / '+(s.received??0))+(lastFrame&&Date.now()-lastFrame>1500?'\nVideo delayed — check internet connection.':'');
   }catch(e){if(t!==version)return;if(e.status===404||e.status===403){end('Room expired or cloud restarted.');return;}status('Cloud connection interrupted. Retrying…');}
   if(t===version)setTimeout(()=>poll(t),1000);
 }

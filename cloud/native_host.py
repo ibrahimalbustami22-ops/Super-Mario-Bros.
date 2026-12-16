@@ -111,18 +111,25 @@ def download_core():
     return out
 
 class Core:
-    def __init__(self,core,rom,pid,net_port,peer_port,state,frame_q,report_q,session_dir,video_mode=None,download_play=False):
-        self.video_mode=video_mode;self.cached_input=(0,0,0,0)
+    def __init__(self,core,rom,pid,net_port,peer_port,state,frame_q,report_q,session_dir,video_mode=None,download_play=False,wfc=False):
+        self.video_mode=video_mode;self.cached_input=(0,0,0,0);self.wfc=wfc
+        if download_play and wfc:raise ValueError("Download Play and WFC cannot be combined")
         self.pid=pid; self.state=state; self.frame_q=frame_q; self.report_q=report_q; self.net=None;self.frame_time=None; self.pixel=0;self.last_frame=0.;self.frame_count=0;self.tx=0;self.rx=0;self.drop=0;self.active=False;self.fatal='';self.last_report=0.;self.options={};self.refs=[];self.running=True;self.loaded=False;self.ready=False
         self.dir=Path(session_dir)/f'player-{pid+1}';self.dir.mkdir(parents=True,exist_ok=True);self.system_dir=Path(session_dir)/'system';self.system_dir.mkdir(exist_ok=True)
         self.firmware_guest=download_play and pid!=0
         if download_play:
             source=self.system_dir;self.system_dir=self.dir/'system';self.system_dir.mkdir(exist_ok=True)
             for name in DS_SYSTEM_FILES:shutil.copyfile(source/name,self.system_dir/name)
-        self.strings={9:os.fsencode(self.system_dir),30:os.fsencode(self.dir),31:os.fsencode(self.dir),38:f'DS-Library-P{pid+1}'.encode()}
+        if wfc:
+            self.system_dir=self.dir/'system';self.system_dir.mkdir(exist_ok=True)
+        # WFC identity and firmware settings must be isolated per room/seat.
+        username=(f'DS{hashlib.sha256(str(session_dir).encode()).hexdigest()[:6]}{pid+1}' if wfc else f'DS-Library-P{pid+1}').encode()
+        self.strings={9:os.fsencode(self.system_dir),30:os.fsencode(self.dir),31:os.fsencode(self.dir),38:username}
         self.overrides={b'melonds_jit_enable':b'enabled',b'melonds_mac_address_mode':b'from-username',b'melonds_render_mode':b'software',b'melonds_network_mode':b'disabled',b'melonds_screen_layout1':b'top-bottom',b'melonds_number_of_screen_layouts':b'1',b'melonds_screen_gap':b'0',b'melonds_touch_mode':b'touch',b'melonds_show_cursor':b'disabled'}
         if download_play:
             self.overrides.update({b'melonds_sysfile_mode':b'native',b'melonds_console_mode':b'ds',b'melonds_boot_mode':b'native' if self.firmware_guest else b'direct',b'melonds_firmware_nds_path':b'firmware.bin'})
+        if wfc:
+            self.overrides.update({b'melonds_sysfile_mode':b'builtin',b'melonds_console_mode':b'ds',b'melonds_boot_mode':b'direct',b'melonds_network_mode':b'indirect',b'melonds_firmware_wfc_dns':b'178.62.43.212'})
         self.sock=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);self.sock.setsockopt(socket.SOL_SOCKET,socket.SO_RCVBUF,512*1024);self.sock.bind(('127.0.0.1',net_port));self.sock.setblocking(False)
         # Cloud workers receive all room ports; legacy two-console LAN host can still pass one peer port.
         self.peers={i:('127.0.0.1',port) for i,port in enumerate(peer_port) if i!=pid} if isinstance(peer_port,(tuple,list)) else {1-pid:('127.0.0.1',peer_port)}
@@ -130,7 +137,9 @@ class Core:
         self.lib=C.CDLL(str(core));self.configure_abi();self.attach_callbacks()
         self.rom=None if self.firmware_guest else Path(rom);self.rom_path=os.fsencode(self.rom) if self.rom else None;self.lib.retro_init();self.inited=True
         sysinfo=System();self.lib.retro_get_system_info(C.byref(sysinfo));self.info=sysinfo
-        if not self.net or not self.net.start or not self.net.receive: raise RuntimeError('This native core does not expose libretro netpacket support. Use a newer melonDS DS build.')
+        if not wfc and (not self.net or not self.net.start or not self.net.receive): raise RuntimeError('This native core does not expose libretro netpacket support. Use a newer melonDS DS build.')
+        if wfc and (self.options.get(b'melonds_network_mode')!=b'indirect' or self.options.get(b'melonds_firmware_wfc_dns')!=b'178.62.43.212'):
+            raise RuntimeError('The installed melonDS DS core does not expose the required indirect WFC and Kaeru DNS options.')
         self.game_data=None;self.rom_mapping=None
         self.game=None
         if not self.firmware_guest:
@@ -276,11 +285,14 @@ class Core:
                 raw=C.string_at(p,n);tmp=self.savefile.with_suffix('.tmp');tmp.write_bytes(raw);tmp.replace(self.savefile)
         except Exception:pass
     def run(self,barrier,stop):
-        barrier.wait(timeout=60);self.start_network();barrier.wait(timeout=20)
+        barrier.wait(timeout=60)
+        if not self.wfc:self.start_network()
+        barrier.wait(timeout=20)
         self.report('linked');deadline=time.perf_counter();start=deadline;last_save=start;last_report=start;frames=0
         while not stop.is_set() and self.running:
-            self.receive()
-            if self.net.poll:self.net.poll()
+            if not self.wfc:
+                self.receive()
+                if self.net.poll:self.net.poll()
             if self.frame_time and self.frame_time.callback:self.frame_time.callback(round(1_000_000/self.fps))
             self.refresh_input();self.lib.retro_run();frames+=1
             if self.fatal:raise RuntimeError(self.fatal)
@@ -305,9 +317,14 @@ class Core:
         if self.rom_mapping is not None:
             self.game_data=None;self.rom_mapping.close();self.rom_mapping=None
 
-def worker(core,rom,pid,port,other,state,frames,reports,folder,barrier,stop,video_mode=None,download_play=False):
+def worker(core,rom,pid,port,other,state,frames,reports,folder,barrier,stop,video_mode=None,download_play=False,wfc=False):
     obj=None
-    try:obj=Core(core,rom,pid,port,other,state,frames,reports,folder,video_mode,download_play);obj.run(barrier,stop)
+    try:
+        if wfc:
+            # Never enable external networking without the dedicated preload guard.
+            if C.CDLL(None).ds_wfc_guard_active()!=1:raise RuntimeError("WFC egress guard inactive")
+            os.environ.pop("WFC_ACCESS_CODE",None)
+        obj=Core(core,rom,pid,port,other,state,frames,reports,folder,video_mode,download_play,wfc);obj.run(barrier,stop)
     except BaseException as e:
         try:reports.put(dict(player=pid+1,event='error',message=str(e)),timeout=1)
         except Exception:pass

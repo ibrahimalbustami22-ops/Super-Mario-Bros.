@@ -13,6 +13,9 @@ CORE=Path(os.getenv("CORE_PATH","/app/core/melondsds_libretro.so"))
 MAX_ROOMS=max(1,min(4,int(os.getenv("MAX_ROOMS","1"))))
 # Reserve every native console upfront, so four-player rooms cannot overload another room.
 MAX_CONSOLES=max(2,min(8,int(os.getenv("MAX_CONSOLES","4"))))
+WFC_ACCESS_CODE=os.getenv("WFC_ACCESS_CODE","")
+WFC_GUARD=Path(os.getenv("WFC_GUARD_PATH","/app/wfc_guard.so"))
+WFC_FAILURES=deque();spawn_lock=threading.Lock()
 MAX_BYTES=128*1024*1024
 CHUNK=4*1024*1024
 IDLE=120
@@ -51,6 +54,31 @@ def firebase_uid(req):
 def equal(a,b):
     return isinstance(a,str) and isinstance(b,str) and hmac.compare_digest(a,b)
 
+def wfc_ready():
+    return 20<=len(WFC_ACCESS_CODE)<=128 and WFC_ACCESS_CODE.isascii() and WFC_ACCESS_CODE.isprintable() and WFC_GUARD.is_file()
+
+def verify_wfc_code(code):
+    if not wfc_ready():raise HTTPException(503,"WFC is disabled. Set a private WFC_ACCESS_CODE (20+ ASCII characters) in Railway and deploy the WFC server.")
+    now=time.monotonic()
+    with lock:
+        while WFC_FAILURES and now-WFC_FAILURES[0]>60:WFC_FAILURES.popleft()
+        if len(WFC_FAILURES)>=10:raise HTTPException(429,"Too many incorrect WFC access codes. Wait one minute and try again.")
+        if not isinstance(code,str) or not code.isascii() or not hmac.compare_digest(code,WFC_ACCESS_CODE):
+            WFC_FAILURES.append(now)
+            raise HTTPException(403,"Incorrect private WFC access code.")
+
+def spawn_worker(process,wfc):
+    # spawn inherits the environment at process creation; regular rooms stay offline.
+    with spawn_lock:
+        if not wfc:process.start();return
+        previous=os.environ.get("LD_PRELOAD")
+        try:
+            os.environ["LD_PRELOAD"]=str(WFC_GUARD)+((":"+previous) if previous else "")
+            process.start()
+        finally:
+            if previous is None:os.environ.pop("LD_PRELOAD",None)
+            else:os.environ["LD_PRELOAD"]=previous
+
 class Session:
     def __init__(self,uid,size,count=2,mode="cartridge"):
         self.code=secrets.token_hex(16);self.host=uid;self.count=count;self.players=[uid]+[None]*(count-1)
@@ -65,6 +93,7 @@ class Session:
         if self.room:return
         if self.received!=self.size:raise HTTPException(409,"Game upload is incomplete")
         self.validate_system_files()
+        if self.mode=="wfc" and not wfc_ready():raise HTTPException(503,"WFC is disabled on this server")
         if not CORE.is_file():raise HTTPException(503,"Native emulator is not installed")
         self.stop_event=CTX.Event();states=[CTX.Array("q",[0,0,0,0,0],lock=True) for _ in range(self.count)]
         frames=[LatestFrameMailbox(CTX) for _ in range(self.count)];reports=CTX.Queue(100);self.barrier=barrier=CTX.Barrier(self.count);ports=tuple(free_ports(self.count))
@@ -72,8 +101,8 @@ class Session:
         self.room=Room(states,frames,reports,self.stop_event,self.video_modes,idle_video=True)
         try:
             for i in range(self.count):
-                p=CTX.Process(target=worker,args=(str(CORE),str(self.rom),i,ports[i],ports,states[i],frames[i],reports,str(self.directory),barrier,self.stop_event,self.video_modes[i],self.mode=="download"))
-                p.start();self.processes.append(p)
+                p=CTX.Process(target=worker,args=(str(CORE),str(self.rom),i,ports[i],ports,states[i],frames[i],reports,str(self.directory),barrier,self.stop_event,self.video_modes[i],self.mode=="download",self.mode=="wfc"))
+                spawn_worker(p,self.mode=="wfc");self.processes.append(p)
         except BaseException:
             self.stop_event.set();raise
     def release_guest(self,i):
@@ -165,7 +194,7 @@ async def privacy(req,call_next):
 
 @app.get("/")
 def health():
-    return {"service":"DS Library cloud multiplayer","coreReady":CORE.is_file(),"maxPlayers":min(4,MAX_CONSOLES)}
+    return {"service":"DS Library cloud multiplayer","coreReady":CORE.is_file(),"maxPlayers":min(4,MAX_CONSOLES),"wfcReady":wfc_ready(),"wfcProvider":"Kaeru WFC"}
 
 async def bounded_body(req,limit):
     raw=bytearray()
@@ -185,8 +214,10 @@ async def body_json(req,limit=2048):
 async def create_room(req:Request):
     uid=await asyncio.to_thread(firebase_uid,req);d=await body_json(req)
     n=d.get("size");count=d.get("players",2);mode=d.get("mode","cartridge")
-    if mode not in ("cartridge","download"):raise HTTPException(400,"Invalid multiplayer mode")
-    if type(count) is not int or not 2<=count<=4:raise HTTPException(400,"Choose 2, 3, or 4 total players")
+    if mode not in ("cartridge","download","wfc"):raise HTTPException(400,"Invalid multiplayer mode")
+    minimum=1 if mode=="wfc" else 2
+    if type(count) is not int or not minimum<=count<=4:raise HTTPException(400,"Choose "+str(minimum)+" to 4 virtual consoles")
+    if mode=="wfc":verify_wfc_code(d.get("wfcCode"))
     if count>MAX_CONSOLES:raise HTTPException(503,"This cloud host currently supports fewer consoles")
     if type(n) is not int or not 512<=n<=MAX_BYTES:raise HTTPException(400,"Choose a DS file between 512 bytes and 128 MB")
     if not CORE.is_file():raise HTTPException(503,"Cloud emulator not ready")

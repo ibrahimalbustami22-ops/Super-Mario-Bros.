@@ -408,7 +408,15 @@ def frame_image(frame):
     return Image.frombytes('RGB',(w,h),raw,'raw','BGR;15',pitch,1)
 
 def encode_image(frame):
-    b=io.BytesIO();frame_image(frame).save(b,'JPEG',quality=78,subsampling=2);return b.getvalue()
+    b=io.BytesIO();frame_image(frame).save(b,'JPEG',quality=88,subsampling=1);return b.getvalue()
+
+# kbps for 1–3 consoles / 4 consoles, plus CRF (lower = sharper).
+# Bound per-player traffic while avoiding the severe macroblocking of v5.
+VIDEO_PROFILES={
+    'high': (4800, 3800, '16', '17'),
+    'balanced': (3200, 2600, '18', '19'),
+    'low': (1800, 1500, '21', '22'),
+}
 
 class H264Encoder:
     """One low-latency, independent Annex B bitstream per DS screen pair."""
@@ -417,11 +425,11 @@ class H264Encoder:
         self.av=av;self.index=0
         self.codec=av.CodecContext.create('libx264','w')
         c=self.codec;c.width=256;c.height=384;c.pix_fmt='yuv420p';c.time_base=Fraction(1,60)
-        c.framerate=Fraction(60,1);c.gop_size=15;c.max_b_frames=0;c.thread_count=1
-        profiles={'high':(1700,1300,'19','21'),'balanced':(1250,1050,'20','22'),'low':(850,700,'23','24')}
-        a,b,c1,c2=profiles.get(profile,profiles['high']);maxrate=b if players>=4 else a;crf=c2 if players>=4 else c1
-        # Quality-driven rate control; retain fast one-thread encoding and no B-frame or lookahead delay.
-        c.options={'preset':'ultrafast','tune':'zerolatency','profile':'baseline','level':'3.1','forced-idr':'1','crf':crf,'x264-params':f'repeat-headers=1:annexb=1:scenecut=0:open-gop=0:vbv-maxrate={maxrate}:vbv-bufsize={maxrate//10}'}
+        c.framerate=Fraction(60,1);c.gop_size=30;c.max_b_frames=0;c.thread_count=1
+        a,b,c1,c2=VIDEO_PROFILES.get(profile,VIDEO_PROFILES['high']);maxrate=b if players>=4 else a;crf=c2 if players>=4 else c1
+        # More efficient motion prediction and a less restrictive VBV burst budget preserve detail.
+        # Zero lookahead, no B-frames and one encoder thread keep output immediate.
+        c.options={'preset':'superfast','tune':'zerolatency','profile':'baseline','level':'3.1','forced-idr':'1','crf':crf,'x264-params':f'repeat-headers=1:annexb=1:scenecut=0:open-gop=0:vbv-maxrate={maxrate}:vbv-bufsize={maxrate//5}:rc-lookahead=0:sync-lookahead=0'}
         c.open()
     def encode(self,frame,force_keyframe=False):
         raw,w,h,pitch,pixel=frame

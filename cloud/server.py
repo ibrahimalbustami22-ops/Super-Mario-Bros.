@@ -196,7 +196,7 @@ async def privacy(req,call_next):
 
 @app.get("/")
 def health():
-    return {"service":"DS Library cloud multiplayer","coreReady":CORE.is_file(),"maxPlayers":min(4,MAX_CONSOLES),"wfcReady":wfc_ready(),"wfcProvider":"Kaeru WFC","build":"stable-v5","audio":True,"inputProtocol":4,"frameTiming":2}
+    return {"service":"DS Library cloud multiplayer","coreReady":CORE.is_file(),"maxPlayers":min(4,MAX_CONSOLES),"wfcReady":wfc_ready(),"wfcProvider":"Kaeru WFC","build":"sharp-v7","videoQualityVersion":2,"audio":True,"inputProtocol":4,"frameTiming":2}
 
 async def bounded_body(req,limit):
     raw=bytearray()

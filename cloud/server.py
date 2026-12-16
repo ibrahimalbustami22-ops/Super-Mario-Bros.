@@ -95,7 +95,7 @@ class Session:
         self.validate_system_files()
         if self.mode=="wfc" and not wfc_ready():raise HTTPException(503,"WFC is disabled on this server")
         if not CORE.is_file():raise HTTPException(503,"Native emulator is not installed")
-        self.stop_event=CTX.Event();states=[CTX.Array("q",[0]*9,lock=True) for _ in range(self.count)]
+        self.stop_event=CTX.Event();states=[CTX.Array("q",[0]*11,lock=True) for _ in range(self.count)]
         frames=[LatestFrameMailbox(CTX) for _ in range(self.count)];reports=CTX.Queue(100);self.barrier=barrier=CTX.Barrier(self.count);ports=tuple(free_ports(self.count))
         self.video_modes=[CTX.Value('i',-1) for _ in range(self.count)]
         self.room=Room(states,frames,reports,self.stop_event,self.video_modes,idle_video=True)
@@ -196,7 +196,7 @@ async def privacy(req,call_next):
 
 @app.get("/")
 def health():
-    return {"service":"DS Library cloud multiplayer","coreReady":CORE.is_file(),"maxPlayers":min(4,MAX_CONSOLES),"wfcReady":wfc_ready(),"wfcProvider":"Kaeru WFC","build":"touch-audio-v3","audio":True,"inputProtocol":3}
+    return {"service":"DS Library cloud multiplayer","coreReady":CORE.is_file(),"maxPlayers":min(4,MAX_CONSOLES),"wfcReady":wfc_ready(),"wfcProvider":"Kaeru WFC","build":"latency-v4","audio":True,"inputProtocol":4,"frameTiming":1}
 
 async def bounded_body(req,limit):
     raw=bytearray()
@@ -327,6 +327,8 @@ def apply_input(s,i,d,token):
                 else:old_mask,old_touch=state[0],state[3]
                 state[5]|=mask&~old_mask
                 if touch and not old_touch:state[6:9]=[1,x,y]
+                if len(state)>=11 and seq is not None and ((mask&~old_mask) or (touch and not old_touch)):
+                    state[9:11]=[seq,int(now*1000)]
             state[:5]=values+[int(now*1000)]
         return True
 
@@ -387,6 +389,11 @@ async def controls(ws:WebSocket,code:str):
         try:await ws.close()
         except (RuntimeError,WebSocketDisconnect):pass
 
+def video_timing_header(timing):
+    """Optional protocol: press sequence, server press-to-capture, capture-to-send (ms)."""
+    seq,press_at,captured_at=timing
+    return struct.pack(">dHH",float(seq),min(65535,max(0,captured_at-press_at)) if press_at else 0,min(65535,max(0,int(time.monotonic()*1000)-captured_at)))
+
 @app.websocket("/api/rooms/{code}/stream")
 async def stream(ws:WebSocket,code:str):
     # Browser must be the configured app origin, and must prove its private room key.
@@ -407,9 +414,10 @@ async def stream(ws:WebSocket,code:str):
         epoch=stream_room.select_stream(i,int(want_h264))
         flow=want_h264 and data.get("flow")==1
         jpeg_flow=data.get("fresh")==1
+        timing_enabled=data.get("timing")==1
         in_flight=deque();credit=4;rtt_samples=deque(maxlen=120)
         if requested is None:await ws.send_json({"ready":True})
-        else:await ws.send_json({"ready":True,"codec":"h264" if want_h264 else "jpeg",**({"flow":1} if flow else {}),**({"jpegFlow":1} if not want_h264 and jpeg_flow else {})})
+        else:await ws.send_json({"ready":True,"codec":"h264" if want_h264 else "jpeg",**({"flow":1} if flow else {}),**({"jpegFlow":1} if not want_h264 and jpeg_flow else {}),**({"timing":1} if timing_enabled else {})})
         send_lock=asyncio.Lock()
         async def send_json_safe(msg):
             async with send_lock:await asyncio.wait_for(ws.send_json(msg),timeout=2)
@@ -425,13 +433,13 @@ async def stream(ws:WebSocket,code:str):
                     if stream_room.stream_epoch[i]!=epoch:return
                     mode=stream_room.modes[i]
                     if mode==1:packets=[p for p in stream_room.h264_packets[i] if p[0]>last_seq]
-                    else:version,img=stream_room.versions[i],stream_room.images[i]
+                    else:version,img,jpeg_timing=stream_room.versions[i],stream_room.images[i],stream_room.jpeg_timing[i]
                 if fast and mode!=1:
                     fast=False;in_flight.clear();rtt_samples.clear();credit=3
-                    await send_json_safe({"codec":"jpeg",**({"jpegFlow":1} if jpeg_flow else {})})
+                    await send_json_safe({"codec":"jpeg",**({"jpegFlow":1} if jpeg_flow else {}),**({"timing":1} if timing_enabled else {})})
                 if mode==1:
-                    if flow and len(in_flight)>=credit:
-                        await asyncio.sleep(.004);continue
+                    if flow and (len(in_flight)>=credit or (in_flight and rtt_samples and time.monotonic()-in_flight[0][1]>min(rtt_samples)+.065)):
+                        await asyncio.sleep(.003);continue
                     if packets:
                         if last_seq>=0 and packets[0][0]!=last_seq+1:waiting=True
                         if len(packets)>(3 if flow else 5) or (flow and len(packets)>1 and time.monotonic()-packets[0][3]>.075):waiting=True
@@ -441,23 +449,23 @@ async def stream(ws:WebSocket,code:str):
                             else:
                                 if time.monotonic()-last_key_request>.2:stream_room.request_keyframe(i,epoch);last_key_request=time.monotonic()
                                 last_seq=packets[-1][0];packets=[]
-                        for seq,key,packet,encoded_at in packets:
+                        for seq,key,packet,captured_at,timing in packets:
                             if flow and len(in_flight)>=credit:break
-                            if flow and time.monotonic()-encoded_at>.12:
+                            if flow and time.monotonic()-captured_at>.12 and len(packets)>1:
                                 waiting=True;last_seq=seq;break
                             if flow:in_flight.append((seq,time.monotonic()))
-                            payload=bytes([int(key)])+(seq.to_bytes(4,"big") if flow else b"")+packet
+                            payload=bytes([int(key)])+(seq.to_bytes(4,"big") if flow else b"")+(video_timing_header(timing) if timing_enabled else b"")+packet
                             await send_bytes_safe(payload)
                             last_seq=seq
                 elif img and version!=last:
                     if jpeg_flow:
-                        if len(in_flight)>=credit:
-                            await asyncio.sleep(.008);continue
+                        if len(in_flight)>=credit or (in_flight and rtt_samples and time.monotonic()-in_flight[0][1]>min(rtt_samples)+.065):
+                            await asyncio.sleep(.004);continue
                         in_flight.append((version,time.monotonic()))
-                        await send_bytes_safe(version.to_bytes(4,"big")+img)
-                    else:await send_bytes_safe(img)
+                        await send_bytes_safe(version.to_bytes(4,"big")+(video_timing_header(jpeg_timing) if timing_enabled else b"")+img)
+                    else:await send_bytes_safe((video_timing_header(jpeg_timing) if timing_enabled else b"")+img)
                     last=version
-                await asyncio.sleep(.005 if mode==1 else .012)
+                await asyncio.sleep(.003 if mode==1 else .007)
         async def receive_inputs():
             nonlocal credit
             last_ping=0.;last_rate=0.;last_request=0.;window_start=time.monotonic();messages=0
@@ -480,7 +488,10 @@ async def stream(ws:WebSocket,code:str):
                             rtt_samples.append(sample)
                             # Don't enlarge the window because of congestion-induced latency.
                             rate=60 if stream_room.modes[i]==1 and stream_room.video_modes[i].value==1 else 30
-                            credit=max(3,min(10 if rate==60 else 6,math.ceil(min(rtt_samples)*rate)+1))
+                            base=min(rtt_samples)
+                            target=max(3,min(10 if rate==60 else 6,math.ceil(base*rate)+1))
+                            # If display acknowledgments slow, shrink the pipeline instead of buffering old video.
+                            credit=max(2,min(target,credit-1)) if sample>base+.065 else target
                 elif kind=='ping':
                     ident=data.get('id')
                     if type(ident) is int and 0<=ident<=2**53 and now-last_ping>=.2:

@@ -18,12 +18,12 @@ class LatestFrameMailbox:
     """One shared-memory frame slot; overwrite stale work rather than pickle raw video."""
     def __init__(self,ctx,capacity=MAX_FRAME):
         self.capacity=capacity;self.buffer=ctx.RawArray(C.c_ubyte,capacity)
-        self.meta=ctx.RawArray('q',5);self.lock=ctx.Lock();self.ready=ctx.Event()
-    def write_ptr(self,ptr,n,w,h,pitch,pixel):
+        self.meta=ctx.RawArray('q',8);self.lock=ctx.Lock();self.ready=ctx.Event()
+    def write_ptr(self,ptr,n,w,h,pitch,pixel,timing=None):
         if not 0<n<=self.capacity or not self.lock.acquire(False):raise queue.Full
         try:
             C.memmove(C.addressof(self.buffer),ptr,n)
-            self.meta[:]=[n,w,h,pitch,pixel];self.ready.set()
+            self.meta[:]=[n,w,h,pitch,pixel]+list(timing or (0,0,int(time.monotonic()*1000)));self.ready.set()
         finally:self.lock.release()
     def put_nowait(self,frame):
         raw,w,h,pitch,pixel=frame;self.write_ptr(raw,len(raw),w,h,pitch,pixel)
@@ -35,13 +35,15 @@ class LatestFrameMailbox:
                 if time.monotonic()>=deadline:raise
                 time.sleep(.001)
     def get(self,timeout=None):
+        return self.get_timed(timeout)[0]
+    def get_timed(self,timeout=None):
         if not self.ready.wait(timeout):raise queue.Empty
         if not self.lock.acquire(timeout=.05):raise queue.Empty
         try:
             if not self.ready.is_set():raise queue.Empty
-            n,w,h,pitch,pixel=self.meta[:]
+            n,w,h,pitch,pixel,press_seq,press_at,captured_at=self.meta[:]
             raw=C.string_at(C.addressof(self.buffer),n);self.ready.clear()
-            return raw,w,h,pitch,pixel
+            return (raw,w,h,pitch,pixel),(press_seq,press_at,captured_at)
         finally:self.lock.release()
     def close(self):pass
     def cancel_join_thread(self):pass
@@ -257,6 +259,7 @@ class Core:
         # Read once per emulated frame, not once per button queried by the core.
         with self.state.get_lock():
             mask,x,y,t,stamp=self.state[:5]
+            self.input_timing=tuple(self.state[9:11]) if len(self.state)>=11 else (0,0)
             # Latch fast taps until the next emulated frame, then consume exactly once.
             if len(self.state)>=9:
                 pressed,tapped,tx,ty=self.state[5:9]
@@ -301,7 +304,7 @@ class Core:
         try:
             n=pitch*h
             if n>8*1024*1024:return
-            if hasattr(self.frame_q,'write_ptr'):self.frame_q.write_ptr(data,n,w,h,pitch,self.pixel)
+            if hasattr(self.frame_q,'write_ptr'):self.frame_q.write_ptr(data,n,w,h,pitch,self.pixel,(*getattr(self,'input_timing',(0,0)),int(now*1000)))
             else:
                 raw=C.string_at(data,n);self.frame_q.put_nowait((raw,w,h,pitch,self.pixel))
         except queue.Full:pass
@@ -444,7 +447,7 @@ class Room:
         self.video_modes=video_modes;self.idle_video=idle_video;self.modes=[-1 if idle_video else 0]*self.count;self.stream_epoch=[0]*self.count
         if self.video_modes is not None:
             for value,mode in zip(self.video_modes,self.modes):value.value=mode
-        self.h264_packets=[deque(maxlen=12) for _ in states];self.h264_seq=[0]*self.count;self.force_key=[False]*self.count
+        self.jpeg_timing=[(0,0,0) for _ in states];self.h264_packets=[deque(maxlen=8) for _ in states];self.h264_seq=[0]*self.count;self.force_key=[False]*self.count
         for i in range(self.count):threading.Thread(target=self.encode_loop,args=(i,),daemon=True).start()
         threading.Thread(target=self.report_loop,daemon=True).start()
     def select_stream(self,i,mode,expected=None):
@@ -453,7 +456,7 @@ class Room:
             if expected is not None and self.stream_epoch[i]!=expected:return None
             self.stream_epoch[i]+=1;mode=-1 if mode<0 and self.idle_video else int(bool(mode>0 and self.video_modes is not None));self.modes[i]=mode
             if self.video_modes is not None:self.video_modes[i].value=mode
-            self.h264_packets[i].clear();self.force_key[i]=mode==1;self.images[i]=None;self.cv.notify_all()
+            self.h264_packets[i].clear();self.force_key[i]=mode==1;self.images[i]=None;self.jpeg_timing[i]=(0,0,0);self.cv.notify_all()
             return self.stream_epoch[i]
     def ensure_jpeg(self,i):
         with self.cv:
@@ -469,7 +472,10 @@ class Room:
     def encode_loop(self,i):
         encoder=None;encoder_epoch=-1
         while not self.stop.is_set():
-            try:frame=self.frames[i].get(timeout=.25)
+            try:
+                mailbox=self.frames[i]
+                if hasattr(mailbox,'get_timed'):frame,timing=mailbox.get_timed(timeout=.25)
+                else:frame=mailbox.get(timeout=.25);timing=(0,0,int(time.monotonic()*1000))
             except queue.Empty:continue
             except (ValueError,OSError,EOFError):return
             with self.cv:
@@ -483,14 +489,14 @@ class Room:
                     with self.cv:
                         if self.stream_epoch[i]!=epoch or self.modes[i]!=1:continue
                         for key,data in packets:
-                            self.h264_seq[i]+=1;self.h264_packets[i].append((self.h264_seq[i],key,data,time.monotonic()))
+                            self.h264_seq[i]+=1;self.h264_packets[i].append((self.h264_seq[i],key,data,timing[2]/1000,timing))
                         self.cv.notify_all()
                 else:
                     encoder=None
                     img=encode_image(frame)
                     with self.cv:
                         if self.stream_epoch[i]!=epoch or self.modes[i]!=0:continue
-                        self.images[i]=img;self.versions[i]+=1;self.cv.notify_all()
+                        self.images[i]=img;self.jpeg_timing[i]=timing;self.versions[i]+=1;self.cv.notify_all()
             except Exception as e:
                 print('Frame error:',e,flush=True)
                 if mode==1:

@@ -17,12 +17,27 @@ let wideLayout=false,immersive=false,nativeFullscreen=false,roomMode='cartridge'
 let controllerPresent=false,autoImmersive=false,focusActive=true;
 let soundWanted=true,audioCtx=null,audioSocket=null,audioRetry=0,audioReady=false,audioNext=0,audioExpected=null,audioAttempts=0,audioUnavailable=false,audioFormat="s16le-stereo";const audioNodes=new Set();
 const SYSTEM_FILES=[['bios7','bios7.bin',[16384]],['bios9','bios9.bin',[4096]],['firmware','firmware.bin',[262144,524288]]];
-let lastInputAt=0,inputRetry=0,inputRAF=0,urgentDirty=false,lastHttpEdge=0,lastControlProbe=0;const contacts=new Map(),keysDown=new Set();
+let lastInputAt=0,inputRetry=0,inputRAF=0,urgentDirty=false,lastHttpEdge=0,lastControlProbe=0;
+let inputRevision=0,lastEdgeMask=0,lastEdgeTouch=false;const releaseTimers=new Set();const contacts=new Map(),keysDown=new Set();
 let controlSocket=null,controlReady=false,controlLatency=null,inputSequence=0;
 const inputTimes=new Map();
 let keyboard=0,pad=0,pointers=new Map(),touchId=null,x=0,y=0,touch=false;
 let streamSocket=null,streamDecoder=null,streamReady=false,streamMode='connecting',streamFrames=0,streamSample=0;
 let pendingDisplay=null,displayRAF=0,streamTarget=60,pendingRate=0,rateSentAt=0,streamStarted=0,pingMs=null,videoAverage=null,minimumPing=null,slowSamples=0,goodSamples=0,retried60=false,lastKeyRequest=0,lastRateChange=0,lastVideoAck=null;
+let backendReady=null,backendBuild='';
+async function checkBackend(){
+  if(!cloudReady)return;
+  try{
+    const r=await deadline(fetch(cloud+'/',{cache:'no-store',referrerPolicy:'no-referrer'}),5000,'Server check timed out');
+    if(!r.ok)return;
+    const d=await r.json();backendBuild=typeof d.build==='string'?d.build:'';backendReady=d.audio===true&&d.inputProtocol>=3;
+    const msg=$('serverBuild');msg.hidden=backendReady;
+    if(!backendReady)msg.textContent='Cloud server update required. Upload both Python files to GitHub’s cloud folder and wait for Railway. The old server has no audio and misses quick taps.';
+    else msg.textContent='';
+    if(backendReady&&soundWanted){audioUnavailable=false;audioAttempts=0;if(gameActive()&&audioCtx?.state==='running')openAudio(version);}
+    updateSoundUI();
+  }catch{}
+}
 function update(){
   // Keep buttons actionable so missing requirements show an explanation rather than a dead control.
   $('host').disabled=busy||!!role;$('join').disabled=busy||!!role;
@@ -79,7 +94,7 @@ function display(){
   $('play').hidden=true;$('stats').textContent='Starting cloud emulator…';resetControls();applyLayout();
 }
 function play(t){
-  active(t);busy=false;inputSequence=0;inputBusy=false;lastInputAt=0;$('play').hidden=false;$('playInvite').hidden=role!=='host'||roomCapacity<2;if(roomCapacity===1)$('room').hidden=true;update();applyLayout();backingCtx.fillStyle='#000';backingCtx.fillRect(0,0,256,384);paintDisplay();lastFrame=0;streamFrames=0;streamSample=Date.now();openControls(t);openStream(t);audioAttempts=0;audioUnavailable=false;void unlockAudio();poll(t);
+  active(t);busy=false;inputSequence=0;inputBusy=false;lastInputAt=0;$('play').hidden=false;$('playInvite').hidden=role!=='host'||roomCapacity<2;if(roomCapacity===1)$('room').hidden=true;update();applyLayout();backingCtx.fillStyle='#000';backingCtx.fillRect(0,0,256,384);paintDisplay();lastFrame=0;streamFrames=0;streamSample=Date.now();openControls(t);openStream(t);void checkBackend();audioAttempts=0;audioUnavailable=false;void unlockAudio();poll(t);
 }
 async function host(){
   if(busy||role)return;
@@ -165,21 +180,21 @@ function updateFullscreen(){
 }
 function enterFullscreen(native=true){
   if(playEl.hidden||immersive)return;
-  immersive=true;updateFullscreen();
+  releaseTouches();immersive=true;updateFullscreen();
   // Automatic controller entry must work even without a native fullscreen user gesture.
   if(!native)return;
   const request=playEl.requestFullscreen||playEl.webkitRequestFullscreen;
   if(request){try{Promise.resolve(request.call(playEl)).catch(()=>{});}catch{}}
 }
 function exitFullscreen(){
-  immersive=false;nativeFullscreen=false;autoImmersive=false;
+  releaseTouches();immersive=false;nativeFullscreen=false;autoImmersive=false;
   if(getFullscreen()===playEl){const exit=document.exitFullscreen||document.webkitExitFullscreen;if(exit){try{Promise.resolve(exit.call(document)).catch(()=>{});}catch{}}}
   updateFullscreen();
 }
 function fullscreenChanged(){
   const actual=getFullscreen()===playEl;
   if(actual&&playEl.hidden){exitFullscreen();return;}
-  if(actual){nativeFullscreen=true;immersive=true;updateFullscreen();}
+  if(actual){nativeFullscreen=true;releaseTouches();immersive=true;updateFullscreen();}
   else if(nativeFullscreen){nativeFullscreen=false;immersive=false;autoImmersive=false;updateFullscreen();}
 }
 $('fullscreenToggle').onclick=()=>immersive?exitFullscreen():enterFullscreen();
@@ -235,11 +250,12 @@ function drawDSFrame(source){
 }
 function updateSoundUI(){
   const unlocked=audioCtx?.state==='running';
-  const label=!soundWanted?'Sound off':audioUnavailable?'Sound unavailable':!unlocked?'Tap for sound':audioReady?'Sound on':'Sound connecting…';
+  const label=!soundWanted?'Sound off':backendReady===false?'Server update required':audioUnavailable?'Retry sound':!unlocked?'Tap for sound':audioReady?'Sound on':'Sound connecting…';
   $('soundToggle').textContent=label;
   $('soundToggle').setAttribute('aria-pressed',String(soundWanted));
   const icon=$('soundOverlay');icon.textContent=!soundWanted?'🔇':audioReady&&unlocked?'🔊':'🔈';
   icon.title=label;icon.setAttribute('aria-label',label);icon.setAttribute('aria-pressed',String(soundWanted));
+  const diagnostic=$('soundDiagnostic');diagnostic.hidden=!soundWanted||(!audioUnavailable&&backendReady!==false&&unlocked&&audioReady);diagnostic.textContent=backendReady===false?'No sound: Railway is running the old Python server.':label;
 }
 function resetAudioQueue(){
   for(const source of audioNodes){try{source.stop();source.disconnect();}catch{}}
@@ -252,7 +268,7 @@ function closeAudio(){
   updateSoundUI();
 }
 function openAudio(t){
-  if(!soundWanted||audioCtx?.state!=='running'||!gameActive()||t!==version||audioSocket||audioRetry||audioUnavailable)return;
+  if(!soundWanted||backendReady===false||audioCtx?.state!=='running'||!gameActive()||t!==version||audioSocket||audioRetry||audioUnavailable)return;
   let ws,timer;
   const failed=()=>{
     clearTimeout(timer);if(audioSocket!==ws)return;
@@ -320,11 +336,17 @@ async function unlockAudio(){
       audioCtx=new AC({latencyHint:'interactive'});
       audioCtx.onstatechange=()=>{updateSoundUI();if(audioCtx.state==='running')openAudio(version);};
     }
-    if(audioCtx.state!=='running')await audioCtx.resume();
+    if(audioCtx.state!=='running'){
+      const resumed=audioCtx.resume();
+      // One silent sample unlocks playback on WebKit without an audible click.
+      try{const unlock=audioCtx.createBufferSource();unlock.buffer=audioCtx.createBuffer(1,1,audioCtx.sampleRate||44100);unlock.connect(audioCtx.destination);unlock.onended=()=>unlock.disconnect();unlock.start();}catch{}
+      await resumed;
+    }
     updateSoundUI();openAudio(version);
   }catch{updateSoundUI();}
 }
 function toggleSound(){
+  if(backendReady===false){audioUnavailable=false;void checkBackend();void unlockAudio();return;}
   if(!soundWanted){soundWanted=true;audioUnavailable=false;audioAttempts=0;void unlockAudio();}
   else if(audioUnavailable||audioCtx?.state!=='running'){
     audioUnavailable=false;audioAttempts=0;closeAudio();void unlockAudio();
@@ -535,11 +557,11 @@ async function sendInput(force=false,urgent=false){
   urgent=urgent||urgentDirty;
   const control=controlReady&&controlSocket?.readyState===WebSocket.OPEN?controlSocket:null;
   const video=streamReady&&streamSocket?.readyState===WebSocket.OPEN?streamSocket:null;
-  const oldest=inputTimes.values().next().value,stalled=oldest!==undefined&&performance.now()-oldest>Math.max(180,(controlLatency||60)*2.5);
+  const oldest=inputTimes.values().next().value,stalled=oldest!==undefined&&performance.now()-oldest>Math.max(430,(controlLatency||100)*3);
   const probing=stalled&&performance.now()-lastControlProbe>600;
   const candidates=stalled&&!probing?[video,control]:[control,video];
   for(const ws of candidates){
-    if(!ws||ws.bufferedAmount>256)continue;
+    if(!ws||ws.bufferedAmount>(ws===control?512:256))continue;
     const seq=++inputSequence;
     try{
       ws.send(JSON.stringify({...state,seq}));
@@ -556,10 +578,20 @@ async function sendInput(force=false,urgent=false){
   catch{if(t===version){dirty=true;urgentDirty||=urgent;scheduleInputRetry();}}
   finally{if(t===version&&ownBusy){inputBusy=false;if(dirty)scheduleInputRetry();}}
 }
+function clearReleaseTimers(){for(const timer of releaseTimers)clearTimeout(timer);releaseTimers.clear();}
 function changed(edge=true){
   dirty=true;urgentDirty||=edge;
-  if(edge){if(inputRAF){cancelAnimationFrame(inputRAF);inputRAF=0;}sendInput(false,true);}
-  else if(!inputRAF)inputRAF=requestAnimationFrame(()=>{inputRAF=0;sendInput();});
+  if(edge){
+    const mask=controlsMask(),released=!!(lastEdgeMask&~mask)||(lastEdgeTouch&&!touch);
+    lastEdgeMask=mask;lastEdgeTouch=touch;
+    const revision=++inputRevision,t=version;
+    clearReleaseTimers();
+    if(inputRAF){cancelAnimationFrame(inputRAF);inputRAF=0;}sendInput(false,true);
+    if(released)for(const delay of [32,100,200]){
+      const timer=setTimeout(()=>{releaseTimers.delete(timer);if(t===version&&revision===inputRevision)sendInput(true,true);},delay);
+      releaseTimers.add(timer);
+    }
+  }else if(!inputRAF)inputRAF=requestAnimationFrame(()=>{inputRAF=0;sendInput();});
 }
 const kb={ArrowUp:4,ArrowDown:5,ArrowLeft:6,ArrowRight:7,KeyX:8,KeyZ:0,KeyA:9,KeyS:1,KeyQ:10,KeyW:11,Enter:3,ShiftLeft:2,ShiftRight:2};
 function gameActive(){return !!role&&!busy&&!$('play').hidden&&!document.hidden;}
@@ -568,34 +600,38 @@ window.addEventListener('keydown',e=>{if(!gameActive()||!(e.code in kb)||e.targe
 window.addEventListener('keyup',e=>{if(e.code in kb){keysDown.delete(e.code);refreshKeyboard();if(gameActive()&&!e.target?.matches?.('input,select,textarea'))e.preventDefault();}});
 const buttons=[...document.querySelectorAll('[data-bit]')];
 function highlightButtons(){const mask=controlsMask();for(const b of buttons)b.classList.toggle('active',!!(mask&(1<<+b.dataset.bit)));}
+const HIT_SLOP=11;
 function maskAt(group,px,py,initial=null){
   if(!group)return 0;
   const r=group.getBoundingClientRect();
-  if(px<r.left-6||px>r.right+6||py<r.top-6||py>r.bottom+6)return 0;
+  if(!r.width||!r.height||px<r.left-HIT_SLOP||px>r.right+HIT_SLOP||py<r.top-HIT_SLOP||py>r.bottom+HIT_SLOP)return 0;
   if(group.classList.contains('cross')){
     const dx=(px-(r.left+r.width/2))/(r.width/2),dy=(py-(r.top+r.height/2))/(r.height/2);
-    return (dx<-.30?1<<6:dx>.30?1<<7:0)|(dy<-.30?1<<4:dy>.30?1<<5:0);
+    return (dx<-.24?1<<6:dx>.24?1<<7:0)|(dy<-.24?1<<4:dy>.24?1<<5:0);
   }
-  const target=initial||document.elementFromPoint(px,py)?.closest('[data-bit]');
-  if(target&&group.contains(target))return 1<<+target.dataset.bit;
-  // A little tolerance for a thumb drifting just off a circular button.
+  let best=null,distance=Infinity;
   for(const b of group.querySelectorAll('[data-bit]')){
-    const q=b.getBoundingClientRect();
-    if(px>=q.left-5&&px<=q.right+5&&py>=q.top-5&&py<=q.bottom+5)return 1<<+b.dataset.bit;
+    const q=b.getBoundingClientRect();if(!q.width||!q.height)continue;
+    const dx=(px-(q.left+q.width/2))/(q.width/2+HIT_SLOP),dy=(py-(q.top+q.height/2))/(q.height/2+HIT_SLOP);
+    const score=dx*dx+dy*dy;if(score<=1&&score<distance){distance=score;best=b;}
   }
-  return 0;
+  return best?1<<+best.dataset.bit:0;
 }
 function pressContact(id,target,px,py){
   if(!gameActive()||contacts.has(id))return false;
-  const b=target.closest?.('[data-bit]'),cross=target.closest?.('.cross'),group=b?.closest('.face')||cross||b?.closest('.control-side');
+  const b=target.closest?.('[data-bit]'),cross=target.closest?.('.cross')||b?.closest('.cross'),face=target.closest?.('.face')||b?.closest('.face');
+  const group=face||cross||b?.closest('.control-side');
   if(!group)return false;
-  const mask=b&&!cross?1<<+b.dataset.bit:maskAt(group,px,py,b);
-  contacts.set(id,{group,button:b?.classList.contains('small-control')?b:null});pointers.set(id,mask);changed(true);highlightButtons();return true;
+  const small=b?.classList.contains('small-control');
+  const mask=small?1<<+b.dataset.bit:maskAt(group,px,py,b);
+  if(!mask&&!cross)return false; // Leave empty face corners available to the DS stylus.
+  contacts.set(id,{group,button:small?b:null});pointers.set(id,mask);
+  changed(true);highlightButtons();return true;
 }
 function moveContact(id,px,py){
   const contact=contacts.get(id);if(!contact)return false;
   let mask;
-  if(contact.button){const r=contact.button.getBoundingClientRect();mask=px>=r.left-9&&px<=r.right+9&&py>=r.top-9&&py<=r.bottom+9?1<<+contact.button.dataset.bit:0;}
+  if(contact.button){const r=contact.button.getBoundingClientRect();mask=px>=r.left-HIT_SLOP&&px<=r.right+HIT_SLOP&&py>=r.top-HIT_SLOP&&py<=r.bottom+HIT_SLOP?1<<+contact.button.dataset.bit:0;}
   else mask=maskAt(contact.group,px,py);
   if(mask!==(pointers.get(id)||0)){pointers.set(id,mask);changed(true);highlightButtons();}
   return true;
@@ -618,22 +654,58 @@ function touchPoint(px,py){
 function startStylus(id,px,py){
   if(!gameActive()||touchId!==null)return false;
   const r=canvas.getBoundingClientRect();
-  if(wideLayout?px<r.left+r.width/2:py<r.top+r.height/2)return false;
+  if(px<r.left||px>r.right||py<r.top||py>r.bottom||(wideLayout?px<r.left+r.width/2:py<r.top+r.height/2))return false;
   touchId=id;touchPoint(px,py);return true;
 }
-// Use one pointer event path, including iPhone multi-touch. Capture every contact independently.
+// Use actual TouchEvent touch lists on iOS to catch missed pointer-up events.
+// Mouse/pen use pointer capture, with explicit release safeguards.
 const stage=$('stage'),pointerId=e=>'p:'+e.pointerId,touchKey=t=>'t:'+t.identifier;
-function startContact(id,target,px,py){if(soundWanted&&!audioUnavailable&&audioCtx?.state!=='running')void unlockAudio();return target===canvas?startStylus(id,px,py):pressContact(id,target,px,py);}
-if('PointerEvent' in window){
-  stage.addEventListener('pointerdown',e=>{if(e.pointerType==='mouse'&&e.button!==0)return;if(startContact(pointerId(e),e.target,e.clientX,e.clientY)){e.preventDefault();try{stage.setPointerCapture(e.pointerId);}catch{}}},{passive:false});
-  window.addEventListener('pointermove',e=>{const id=pointerId(e);if(touchId===id)touchPoint(e.clientX,e.clientY);else moveContact(id,e.clientX,e.clientY);},true);
-  for(const n of ['pointerup','pointercancel','lostpointercapture'])window.addEventListener(n,e=>releaseContact(pointerId(e)),true);
-}else{
-  // Fallback for legacy browsers without Pointer Events.
-  stage.addEventListener('touchstart',e=>{let handled=false;for(const t of Array.from(e.changedTouches||[]))handled=startContact(touchKey(t),t.target,t.clientX,t.clientY)||handled;if(handled)e.preventDefault();},{passive:false});
-  window.addEventListener('touchmove',e=>{let handled=false;for(const t of Array.from(e.changedTouches||[])){const id=touchKey(t);if(touchId===id){touchPoint(t.clientX,t.clientY);handled=true;}else handled=moveContact(id,t.clientX,t.clientY)||handled;}if(handled)e.preventDefault();},{passive:false,capture:true});
-  for(const n of ['touchend','touchcancel'])window.addEventListener(n,e=>{let handled=false;for(const t of Array.from(e.changedTouches||[]))handled=releaseContact(touchKey(t))||handled;const present=new Set(Array.from(e.touches||[],touchKey));for(const id of [...contacts.keys(),touchId])if(id&&!present.has(id))handled=releaseContact(id)||handled;if(handled&&e.cancelable)e.preventDefault();},{passive:false,capture:true});
+const nativeTouch=typeof window.TouchEvent==='function'&&('ontouchstart' in window||navigator.maxTouchPoints>0);
+function startContact(id,target,px,py){
+  if(soundWanted&&!audioUnavailable&&audioCtx?.state!=='running')void unlockAudio();
+  if(target!==canvas&&pressContact(id,target,px,py))return true;
+  return startStylus(id,px,py);
 }
+function reconcileTouches(list){
+  const present=new Set(Array.from(list||[],touchKey));let changed=false;
+  for(const id of [...contacts.keys(),touchId])if(id&&String(id).startsWith('t:')&&!present.has(id))changed=releaseContact(id)||changed;
+  return changed;
+}
+function handleTouchStart(e){
+  let handled=reconcileTouches(e.touches);
+  for(const t of Array.from(e.changedTouches||[]))handled=startContact(touchKey(t),t.target,t.clientX,t.clientY)||handled;
+  if(handled&&e.cancelable)e.preventDefault();
+}
+function handleTouchMove(e){
+  let handled=reconcileTouches(e.touches);
+  for(const t of Array.from(e.changedTouches||[])){const id=touchKey(t);if(touchId===id){touchPoint(t.clientX,t.clientY);handled=true;}else handled=moveContact(id,t.clientX,t.clientY)||handled;}
+  if(handled&&e.cancelable)e.preventDefault();
+}
+function handleTouchEnd(e){
+  let handled=false;
+  for(const t of Array.from(e.changedTouches||[]))handled=releaseContact(touchKey(t))||handled;
+  handled=reconcileTouches(e.touches)||handled;
+  if(handled&&e.cancelable)e.preventDefault();
+}
+if(nativeTouch||!('PointerEvent' in window)){
+  stage.addEventListener('touchstart',handleTouchStart,{passive:false});
+  window.addEventListener('touchmove',handleTouchMove,{passive:false,capture:true});
+  for(const n of ['touchend','touchcancel'])window.addEventListener(n,handleTouchEnd,{passive:false,capture:true});
+}
+if('PointerEvent' in window){
+  stage.addEventListener('pointerdown',e=>{
+    if((nativeTouch&&e.pointerType==='touch')||(e.pointerType==='mouse'&&e.button!==0))return;
+    if(startContact(pointerId(e),e.target,e.clientX,e.clientY)){if(e.cancelable)e.preventDefault();try{stage.setPointerCapture(e.pointerId);}catch{}}
+  },{passive:false});
+  window.addEventListener('pointermove',e=>{
+    if(nativeTouch&&e.pointerType==='touch')return;const id=pointerId(e);
+    if((e.pointerType==='mouse'||e.pointerType==='pen')&&e.buttons===0){releaseContact(id);return;}
+    if(touchId===id)touchPoint(e.clientX,e.clientY);else moveContact(id,e.clientX,e.clientY);
+  },true);
+  for(const n of ['pointerup','pointercancel','lostpointercapture'])window.addEventListener(n,e=>{if(!(nativeTouch&&e.pointerType==='touch'))releaseContact(pointerId(e));},true);
+  window.addEventListener('pointerout',e=>{if(e.pointerType==='mouse'&&!e.relatedTarget&&e.buttons===0)releaseContact(pointerId(e));},true);
+}
+window.addEventListener('orientationchange',releaseTouches);
 stage.addEventListener('contextmenu',e=>e.preventDefault());
 function allReleased(){resetControls();changed(true);}
 window.addEventListener('blur',()=>{focusActive=false;allReleased();});window.addEventListener('focus',()=>{focusActive=true;});
@@ -662,11 +734,12 @@ function gamepad(){
 requestAnimationFrame(gamepad);
 // Send edges immediately, refresh held input to satisfy the server watchdog,
 // but avoid flooding the low-latency channel with repeated neutral snapshots.
-setInterval(()=>{const elapsed=performance.now()-lastInputAt;if(dirty)sendInput(false,urgentDirty);else if(elapsed>((controlsMask()||touch)?75:1000))sendInput(true);},25);
+setInterval(()=>{const elapsed=performance.now()-lastInputAt;if(dirty)sendInput(false,urgentDirty);else if(elapsed>((controlsMask()||touch)?55:500))sendInput(true);},20);
 const invite=parseInvite(location.hash);if(invite)$('joinCode').value=invite.code+'.'+invite.secret;
 // The game library may be blocked by Safari; do not delay authentication or button handlers.
 update();
 void readLibrary();
+void checkBackend();
 void ensureAuth().then(()=>{
   if(!role&&!busy&&$('status').textContent==='Connecting to Firebase…')status(!cloudReady?'Cloud server is not deployed/configured yet. Follow the setup instructions.':invite?'Private invite ready. Select Join room.':'Firebase ready. Create or join a private room.');
   update();

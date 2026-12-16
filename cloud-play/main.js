@@ -15,13 +15,14 @@ const backing=document.createElement('canvas');backing.width=256;backing.height=
 const backingCtx=backing.getContext('2d',{alpha:false});backingCtx.imageSmoothingEnabled=false;
 let wideLayout=false,immersive=false,nativeFullscreen=false,roomMode='cartridge',roomCapacity=2;
 let controllerPresent=false,autoImmersive=false,focusActive=true;
+let soundWanted=true,audioCtx=null,audioSocket=null,audioRetry=0,audioReady=false,audioNext=0,audioExpected=null,audioAttempts=0,audioUnavailable=false,audioFormat="s16le-stereo";const audioNodes=new Set();
 const SYSTEM_FILES=[['bios7','bios7.bin',[16384]],['bios9','bios9.bin',[4096]],['firmware','firmware.bin',[262144,524288]]];
 let lastInputAt=0,inputRetry=0,inputRAF=0,urgentDirty=false,lastHttpEdge=0,lastControlProbe=0;const contacts=new Map(),keysDown=new Set();
 let controlSocket=null,controlReady=false,controlLatency=null,inputSequence=0;
 const inputTimes=new Map();
 let keyboard=0,pad=0,pointers=new Map(),touchId=null,x=0,y=0,touch=false;
 let streamSocket=null,streamDecoder=null,streamReady=false,streamMode='connecting',streamFrames=0,streamSample=0;
-let pendingDisplay=null,displayRAF=0,streamTarget=60,pendingRate=0,rateSentAt=0,streamStarted=0,pingMs=null,videoAverage=null,slowSamples=0,goodSamples=0,retried60=false,lastKeyRequest=0,lastRateChange=0,lastVideoAck=null;
+let pendingDisplay=null,displayRAF=0,streamTarget=60,pendingRate=0,rateSentAt=0,streamStarted=0,pingMs=null,videoAverage=null,minimumPing=null,slowSamples=0,goodSamples=0,retried60=false,lastKeyRequest=0,lastRateChange=0,lastVideoAck=null;
 function update(){
   // Keep buttons actionable so missing requirements show an explanation rather than a dead control.
   $('host').disabled=busy||!!role;$('join').disabled=busy||!!role;
@@ -78,10 +79,11 @@ function display(){
   $('play').hidden=true;$('stats').textContent='Starting cloud emulator…';resetControls();applyLayout();
 }
 function play(t){
-  active(t);busy=false;inputSequence=0;inputBusy=false;lastInputAt=0;$('play').hidden=false;$('playInvite').hidden=role!=='host'||roomCapacity<2;if(roomCapacity===1)$('room').hidden=true;update();applyLayout();backingCtx.fillStyle='#000';backingCtx.fillRect(0,0,256,384);paintDisplay();lastFrame=0;streamFrames=0;streamSample=Date.now();openControls(t);openStream(t);poll(t);
+  active(t);busy=false;inputSequence=0;inputBusy=false;lastInputAt=0;$('play').hidden=false;$('playInvite').hidden=role!=='host'||roomCapacity<2;if(roomCapacity===1)$('room').hidden=true;update();applyLayout();backingCtx.fillStyle='#000';backingCtx.fillRect(0,0,256,384);paintDisplay();lastFrame=0;streamFrames=0;streamSample=Date.now();openControls(t);openStream(t);audioAttempts=0;audioUnavailable=false;void unlockAudio();poll(t);
 }
 async function host(){
   if(busy||role)return;
+  void unlockAudio();
   if(!cloudReady){status('Cloud server is not configured.');return;}
   // Some mobile pickers restore a FileList without delivering a change event.
   const picked=$('file').files[0];if(picked&&picked.size){if(!/\.nds$/i.test(picked.name)){status('Select a DS game ending in .nds. Selected: '+picked.name);return;}file=picked;}
@@ -125,6 +127,7 @@ async function host(){
 }
 async function join(){
   if(busy||role)return;
+  void unlockAudio();
   if(!cloudReady){status('Cloud server is not configured.');return;}
   const invite=parseInvite($('joinCode').value);
   if(!invite){status('Paste the full private invite link from Player 1. Old room codes no longer work.');return;}
@@ -139,7 +142,7 @@ async function join(){
 }
 async function end(message='Left room.'){
   const oldKey=key,oldCode=code;
-  resetControls();changed(true);version++;closeControls();closeStream();role=null;key='';code='';busy=false;inputBusy=false;controllerPresent=false;autoImmersive=false;document.body.classList.remove('controller-playing');
+  resetControls();changed(true);version++;closeControls();closeStream();closeAudio();if(audioCtx?.state==='running')void audioCtx.suspend().catch(()=>{});role=null;key='';code='';busy=false;inputBusy=false;controllerPresent=false;autoImmersive=false;document.body.classList.remove('controller-playing');
   exitFullscreen();resetControls();$('play').hidden=true;applyLayout();roomMode='cartridge';roomCapacity=2;$('room').hidden=true;$('setup').hidden=false;status(message);update();
   if(oldKey&&oldCode){try{await fetch(cloud+'/api/rooms/'+oldCode,{method:'DELETE',headers:{Authorization:'Bearer '+oldKey},cache:'no-store',referrerPolicy:'no-referrer'});}catch{}}
 }
@@ -148,11 +151,14 @@ $('copy').onclick=async()=>{try{await navigator.clipboard.writeText($('roomLink'
 $('playInvite').onclick=()=>$('copy').click();
 const landscapeQuery=matchMedia('(orientation: landscape)');
 try{const pref=localStorage.getItem('ds-cloud-layout');if(['auto','portrait','landscape'].includes(pref))$('layoutMode').value=pref;
-  if(localStorage.getItem('ds-cloud-controller')==='touch')$('controllerMode').value='touch';}catch{}
+  if(localStorage.getItem('ds-cloud-controller')==='touch')$('controllerMode').value='touch';
+  if(localStorage.getItem('ds-cloud-fullsize')==='fill')$('fullSize').value='fill';
+  soundWanted=localStorage.getItem('ds-cloud-sound')!=='off';}catch{}
 const playEl=$('play'),holder=$('screenHolder');
 const getFullscreen=()=>document.fullscreenElement||document.webkitFullscreenElement||null;
 function updateFullscreen(){
   document.body.classList.toggle('fullscreen-playing',immersive&&!playEl.hidden);
+  document.body.classList.toggle('fill-playing',immersive&&$('fullSize').value==='fill');
   $('fullscreenToggle').textContent=immersive?'Exit fullscreen':'⛶ Fullscreen';
   $('fullscreenToggle').setAttribute('aria-pressed',String(immersive));
   applyLayout();
@@ -187,6 +193,7 @@ function fitScreen(){
   if(!fixed){canvas.style.width=canvas.style.height='';return;}
   const w=wideLayout?512:256,h=wideLayout?192:384;
   const scale=Math.min(holder.clientWidth/w,holder.clientHeight/h);
+  if(immersive&&$('fullSize').value==='fill'){canvas.style.width=holder.clientWidth+'px';canvas.style.height=holder.clientHeight+'px';return;}
   if(scale>0){const width=Math.floor(w*scale)+'px',height=Math.floor(h*scale)+'px';
     if(canvas.style.width!==width)canvas.style.width=width;if(canvas.style.height!==height)canvas.style.height=height;}
 }
@@ -211,6 +218,7 @@ function applyLayout(){
   document.body.classList.toggle('bottom-dock',wide&&!controllerPresent&&dockScale>sideScale*1.13);
   fitScreen();if(!layoutRAF)layoutRAF=requestAnimationFrame(()=>{layoutRAF=0;fitScreen();});
 }
+$('fullSize').onchange=()=>{try{localStorage.setItem('ds-cloud-fullsize',$('fullSize').value);}catch{}updateFullscreen();};
 $('layoutMode').onchange=()=>{try{localStorage.setItem('ds-cloud-layout',$('layoutMode').value);}catch{}applyLayout();};
 $('controllerMode').onchange=()=>{try{localStorage.setItem('ds-cloud-controller',$('controllerMode').value);}catch{}if($('controllerMode').value==='touch')updateController(false);};
 window.addEventListener('resize',applyLayout);
@@ -225,6 +233,107 @@ function paintDisplay(){
 function drawDSFrame(source){
   backingCtx.drawImage(source,0,0,256,384);paintDisplay();
 }
+function updateSoundUI(){
+  const unlocked=audioCtx?.state==='running';
+  const label=!soundWanted?'Sound off':audioUnavailable?'Sound unavailable':!unlocked?'Tap for sound':audioReady?'Sound on':'Sound connecting…';
+  $('soundToggle').textContent=label;
+  $('soundToggle').setAttribute('aria-pressed',String(soundWanted));
+  const icon=$('soundOverlay');icon.textContent=!soundWanted?'🔇':audioReady&&unlocked?'🔊':'🔈';
+  icon.title=label;icon.setAttribute('aria-label',label);icon.setAttribute('aria-pressed',String(soundWanted));
+}
+function resetAudioQueue(){
+  for(const source of audioNodes){try{source.stop();source.disconnect();}catch{}}
+  audioNodes.clear();audioNext=0;audioExpected=null;
+}
+function closeAudio(){
+  clearTimeout(audioRetry);audioRetry=0;
+  const ws=audioSocket;audioSocket=null;audioReady=false;resetAudioQueue();
+  if(ws){try{ws.close();}catch{}}
+  updateSoundUI();
+}
+function openAudio(t){
+  if(!soundWanted||audioCtx?.state!=='running'||!gameActive()||t!==version||audioSocket||audioRetry||audioUnavailable)return;
+  let ws,timer;
+  const failed=()=>{
+    clearTimeout(timer);if(audioSocket!==ws)return;
+    closeAudio();
+    if(t===version&&soundWanted&&gameActive()){
+      if(++audioAttempts>=4){audioUnavailable=true;updateSoundUI();return;}
+      audioRetry=setTimeout(()=>{audioRetry=0;openAudio(t);},Math.min(5000,1000*audioAttempts));
+    }
+  };
+  try{
+    const url=new URL(cloud+endpoint('/audio'));url.protocol='wss:';
+    ws=new WebSocket(url);audioSocket=ws;ws.binaryType='arraybuffer';
+    timer=setTimeout(failed,4500);
+    ws.onopen=()=>{if(t===version&&audioSocket===ws)ws.send(JSON.stringify({key,codec:'adpcm'}));};
+    ws.onmessage=e=>{
+      if(t!==version||audioSocket!==ws||!soundWanted)return;
+      if(typeof e.data==='string'){
+        try{const msg=JSON.parse(e.data);if(msg.ready&&['s16le-stereo','ima-adpcm-stereo'].includes(msg.format)){audioFormat=msg.format;clearTimeout(timer);audioReady=true;audioAttempts=0;updateSoundUI();}}catch{}
+        return;
+      }
+      if(audioReady&&audioCtx?.state==='running'){try{playAudioPacket(e.data);}catch{resetAudioQueue();}}
+    };
+    ws.onerror=failed;ws.onclose=failed;
+  }catch{audioUnavailable=true;closeAudio();}
+}
+const imaSteps=[7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31,34,37,41,45,50,55,60,66,73,80,88,97,107,118,130,143,157,173,190,209,230,253,279,307,337,371,408,449,494,544,598,658,724,796,876,963,1060,1166,1282,1411,1552,1707,1878,2066,2272,2499,2749,3024,3327,3660,4026,4428,4871,5358,5894,6484,7132,7845,8630,9493,10442,11487,12635,13899,15289,16818,18500,20350,22385,24623,27086,29794,32767];
+const imaIndex=[-1,-1,-1,-1,2,4,6,8];
+function decodeADPCM(view,offset,out,predictor,index){
+  for(let i=0;i<out.length;i++){
+    const byte=view.getUint8(offset+(i>>1)),n=i&1?byte&15:byte>>4,step=imaSteps[index];
+    let diff=step>>3;if(n&4)diff+=step;if(n&2)diff+=step>>1;if(n&1)diff+=step>>2;
+    predictor=Math.max(-32768,Math.min(32767,predictor+(n&8?-diff:diff)));
+    index=Math.max(0,Math.min(88,index+imaIndex[n&7]));out[i]=predictor/32768;
+  }
+}
+function playAudioPacket(data){
+  if(!(data instanceof ArrayBuffer)||data.byteLength<12)return;
+  const view=new DataView(data),rate=view.getUint32(0),start=view.getUint32(4);
+  const compressed=audioFormat==='ima-adpcm-stereo';
+  if(compressed&&data.byteLength<18)return;
+  const count=compressed?view.getUint16(8):(data.byteLength-8)/4;
+  const channelBytes=Math.ceil(count/2);
+  if(rate<8000||rate>96000||!Number.isInteger(count)||count<1||count>rate*.06||
+    (compressed&&(data.byteLength!==16+2*channelBytes||view.getUint8(12)>88||view.getUint8(15)>88)))return;
+  const now=audioCtx.currentTime;
+  // Audio can skip after a network stall, but must never build a long delayed queue.
+  if((audioExpected!==null&&start!==audioExpected)||audioNext-now>.095)resetAudioQueue();
+  audioExpected=(start+count)>>>0;
+  const buffer=audioCtx.createBuffer(2,count,rate);
+  const left=buffer.getChannelData(0),right=buffer.getChannelData(1);
+  if(compressed){
+    decodeADPCM(view,16,left,view.getInt16(10),view.getUint8(12));
+    decodeADPCM(view,16+channelBytes,right,view.getInt16(13),view.getUint8(15));
+  }else for(let i=0;i<count;i++){left[i]=view.getInt16(8+i*4,true)/32768;right[i]=view.getInt16(10+i*4,true)/32768;}
+  const source=audioCtx.createBufferSource();source.buffer=buffer;source.connect(audioCtx.destination);
+  const at=audioNext>now+.008?audioNext:now+.030;audioNext=at+count/rate;
+  audioNodes.add(source);source.onended=()=>{audioNodes.delete(source);try{source.disconnect();}catch{}};
+  try{source.start(at);}catch{audioNodes.delete(source);source.disconnect();}
+}
+async function unlockAudio(){
+  if(!soundWanted)return;
+  try{
+    if(!audioCtx){
+      const AC=window.AudioContext||window.webkitAudioContext;if(!AC){audioUnavailable=true;updateSoundUI();return;}
+      audioCtx=new AC({latencyHint:'interactive'});
+      audioCtx.onstatechange=()=>{updateSoundUI();if(audioCtx.state==='running')openAudio(version);};
+    }
+    if(audioCtx.state!=='running')await audioCtx.resume();
+    updateSoundUI();openAudio(version);
+  }catch{updateSoundUI();}
+}
+function toggleSound(){
+  if(!soundWanted){soundWanted=true;audioUnavailable=false;audioAttempts=0;void unlockAudio();}
+  else if(audioUnavailable||audioCtx?.state!=='running'){
+    audioUnavailable=false;audioAttempts=0;closeAudio();void unlockAudio();
+  }else{soundWanted=false;closeAudio();if(audioCtx?.state==='running')void audioCtx.suspend().catch(()=>{});}
+  try{localStorage.setItem('ds-cloud-sound',soundWanted?'on':'off');}catch{}
+  updateSoundUI();
+}
+$('soundToggle').onclick=$('soundOverlay').onclick=toggleSound;
+updateSoundUI();
 function clearDisplay(){if(displayRAF)cancelAnimationFrame(displayRAF);displayRAF=0;if(pendingDisplay){try{pendingDisplay.close();}catch{}pendingDisplay=null;}}
 function closeStream(){
   const old=streamSocket,decoder=streamDecoder;streamSocket=null;streamDecoder=null;streamReady=false;lastVideoAck=null;clearDisplay();
@@ -255,23 +364,23 @@ function targetRate(rate){
 }
 function askKeyframe(){if(Date.now()-lastKeyRequest>=250&&streamControl({type:'keyframe'}))lastKeyRequest=Date.now();}
 function adaptiveRate(displayFps,emulatorFps,peerFps){
-  if(!streamMode.startsWith('H.264')||Date.now()-streamStarted<4000)return;
+  if(!streamMode.startsWith('H.264')||Date.now()-streamStarted<2500)return;
   const selected=$('videoSpeed').value;
   if(selected==='60'||selected==='30'){targetRate(Number(selected));return;}
   const speed=Math.min(Number(emulatorFps),Number(peerFps));if(!Number.isFinite(speed))return;
   videoAverage=videoAverage===null?displayFps:.35*displayFps+.65*videoAverage;
   if(streamTarget===60){
-    slowSamples=(speed<53||videoAverage<39)?slowSamples+1:0;goodSamples=0;
-    if(slowSamples>=4&&Date.now()-lastRateChange>6000)targetRate(30);
+    slowSamples=(speed<53||videoAverage<39||(minimumPing!==null&&pingMs>minimumPing+85))?slowSamples+1:0;goodSamples=0;
+    if(slowSamples>=3&&Date.now()-lastRateChange>3500)targetRate(30);
   }else{
-    slowSamples=0;goodSamples=(speed>=57&&videoAverage>=26&&(pingMs===null||pingMs<130))?goodSamples+1:0;
+    slowSamples=0;goodSamples=(speed>=57&&videoAverage>=26&&(minimumPing===null||pingMs<minimumPing+40))?goodSamples+1:0;
     if(goodSamples>=6&&Date.now()-lastRateChange>12000)targetRate(60);
   }
 }
 $('videoSpeed').onchange=()=>{slowSamples=goodSamples=0;videoAverage=null;retried60=false;const v=$('videoSpeed').value;if(v!=='auto')targetRate(Number(v));else targetRate(60);};
 async function openStream(t,preferH264=true,attempt=0){
-  streamMode='connecting';streamReady=false;streamTarget=60;pendingRate=0;streamStarted=Date.now();pingMs=null;videoAverage=null;slowSamples=goodSamples=0;retried60=false;lastRateChange=Date.now();
-  let ws,decodeBusy=false,latestJPEG=null,timer=null,fellBack=false,config=null,codecMode='jpeg',waitingKey=true,lastTimestamp=0,firstDecoded=false,flow=false,lastWireSeq=-1;
+  streamMode='connecting';streamReady=false;streamTarget=60;pendingRate=0;streamStarted=Date.now();pingMs=null;minimumPing=null;videoAverage=null;slowSamples=goodSamples=0;retried60=false;lastRateChange=Date.now();
+  let ws,decodeBusy=false,latestJPEG=null,jpegFlow=false,timer=null,fellBack=false,config=null,codecMode='jpeg',waitingKey=true,lastTimestamp=0,firstDecoded=false,flow=false,lastWireSeq=-1;
   if(preferH264&&typeof VideoDecoder==='function'&&typeof EncodedVideoChunk==='function'){
     const candidate={codec:'avc1.42C01F',codedWidth:256,codedHeight:384,optimizeForLatency:true,hardwareAcceleration:'prefer-hardware'};
     try{if((await VideoDecoder.isConfigSupported(candidate)).supported)config=candidate;}catch{}
@@ -295,11 +404,9 @@ async function openStream(t,preferH264=true,attempt=0){
       output:frame=>{
         if(t!==version||streamSocket!==ws){frame.close();return;}
         firstDecoded=true;
-        if(pendingDisplay)pendingDisplay.close();pendingDisplay=frame;
-        if(!displayRAF)displayRAF=requestAnimationFrame(()=>{
-          displayRAF=0;const latest=pendingDisplay;pendingDisplay=null;if(!latest)return;
-          try{if(t===version&&streamSocket===ws){drawDSFrame(latest);lastFrame=Date.now();streamFrames++;}}finally{latest.close();}
-        });
+        // The compositor will present the latest canvas at the next refresh; don't wait
+        // for another requestAnimationFrame before submitting this decoded frame.
+        try{drawDSFrame(frame);lastFrame=Date.now();streamFrames++;}catch{jpegFallback();}finally{frame.close();}
       },
       error:()=>jpegFallback()
     });
@@ -310,12 +417,12 @@ async function openStream(t,preferH264=true,attempt=0){
     const url=new URL(cloud+endpoint('/stream'));url.protocol='wss:';
     ws=new WebSocket(url);streamSocket=ws;ws.binaryType='arraybuffer';
     timer=setTimeout(fallback,5000);
-    ws.onopen=()=>{if(t===version&&streamSocket===ws)ws.send(JSON.stringify({key,codec:config?'h264':'jpeg',flow:1}));};
+    ws.onopen=()=>{if(t===version&&streamSocket===ws)ws.send(JSON.stringify({key,codec:config?'h264':'jpeg',flow:1,fresh:1}));};
     ws.onmessage=async event=>{
       if(t!==version||streamSocket!==ws)return;
       if(typeof event.data==='string'){
         let msg;try{msg=JSON.parse(event.data);}catch{return;}
-        if(typeof msg.pong==='number'){const ms=Math.max(0,Math.round(performance.now()-msg.pong));pingMs=pingMs===null?ms:Math.round(.4*ms+.6*pingMs);return;}
+        if(typeof msg.pong==='number'){const ms=Math.max(0,Math.round(performance.now()-msg.pong));pingMs=pingMs===null?ms:Math.round(.4*ms+.6*pingMs);minimumPing=minimumPing===null?ms:Math.min(minimumPing,ms);return;}
         if(msg.rate===30||msg.rate===60){streamTarget=msg.rate;pendingRate=0;videoAverage=null;slowSamples=goodSamples=0;lastRateChange=Date.now();return;}
         if(msg.ready||msg.codec){
           try{
@@ -323,7 +430,7 @@ async function openStream(t,preferH264=true,attempt=0){
               codecMode='h264';flow=msg.flow===1;lastWireSeq=-1;startDecoder();streamMode='H.264 / WebSocket';
             }else{
               const old=streamDecoder;streamDecoder=null;clearDisplay();if(old){try{old.close();}catch{}}
-              codecMode='jpeg';lastVideoAck=null;streamMode='JPEG / WebSocket';
+              codecMode='jpeg';jpegFlow=msg.jpegFlow===1;lastVideoAck=null;streamMode='JPEG / WebSocket';
             }
             clearTimeout(timer);streamReady=true;streamStarted=Date.now();sendInput(true);
             if(codecMode==='h264'&&$('videoSpeed').value==='30')targetRate(30);
@@ -339,13 +446,15 @@ async function openStream(t,preferH264=true,attempt=0){
           const keyframe=packet[0]===1;
           let gap=false;
           if(flow){const seq=new DataView(event.data).getUint32(1);gap=lastWireSeq>=0&&seq!==lastWireSeq+1;lastWireSeq=seq;lastVideoAck=seq;streamControl({type:'video_ack',seq});}
-          if(decoder.decodeQueueSize>=5||gap){decoder.reset();decoder.configure(config);waitingKey=true;clearDisplay();if(!keyframe)askKeyframe();}
+          if(decoder.decodeQueueSize>=4||gap){decoder.reset();decoder.configure(config);waitingKey=true;clearDisplay();if(!keyframe)askKeyframe();}
           if(waitingKey&&!keyframe){askKeyframe();return;}
           waitingKey=false;lastTimestamp=Math.max(lastTimestamp+1,Math.round(performance.now()*1000));
           decoder.decode(new EncodedVideoChunk({type:keyframe?'key':'delta',timestamp:lastTimestamp,duration:16667,data:packet.subarray(header)}));
         }catch{jpegFallback();}
       }else{
-        latestJPEG=event.data;
+        // New servers wrap JPEG frames in a sequence header for bounded in-flight video.
+        if(jpegFlow){if(event.data.byteLength<=4)return;const seq=new DataView(event.data).getUint32(0);lastVideoAck=seq;streamControl({type:'video_ack',seq});latestJPEG=event.data.slice(4);}
+        else latestJPEG=event.data;
         if(decodeBusy)return;decodeBusy=true;
         try{while(latestJPEG&&t===version&&streamSocket===ws){
           const bytes=latestJPEG;latestJPEG=null;
@@ -514,7 +623,7 @@ function startStylus(id,px,py){
 }
 // Use one pointer event path, including iPhone multi-touch. Capture every contact independently.
 const stage=$('stage'),pointerId=e=>'p:'+e.pointerId,touchKey=t=>'t:'+t.identifier;
-function startContact(id,target,px,py){return target===canvas?startStylus(id,px,py):pressContact(id,target,px,py);}
+function startContact(id,target,px,py){if(soundWanted&&!audioUnavailable&&audioCtx?.state!=='running')void unlockAudio();return target===canvas?startStylus(id,px,py):pressContact(id,target,px,py);}
 if('PointerEvent' in window){
   stage.addEventListener('pointerdown',e=>{if(e.pointerType==='mouse'&&e.button!==0)return;if(startContact(pointerId(e),e.target,e.clientX,e.clientY)){e.preventDefault();try{stage.setPointerCapture(e.pointerId);}catch{}}},{passive:false});
   window.addEventListener('pointermove',e=>{const id=pointerId(e);if(touchId===id)touchPoint(e.clientX,e.clientY);else moveContact(id,e.clientX,e.clientY);},true);
@@ -528,8 +637,8 @@ if('PointerEvent' in window){
 stage.addEventListener('contextmenu',e=>e.preventDefault());
 function allReleased(){resetControls();changed(true);}
 window.addEventListener('blur',()=>{focusActive=false;allReleased();});window.addEventListener('focus',()=>{focusActive=true;});
-window.addEventListener('pagehide',allReleased);
-document.addEventListener('visibilitychange',()=>{if(document.hidden)allReleased();else focusActive=true;});
+window.addEventListener('pagehide',()=>{allReleased();closeAudio();});
+document.addEventListener('visibilitychange',()=>{if(document.hidden){allReleased();closeAudio();}else{focusActive=true;void unlockAudio();}});
 function updateController(present){
   if(present===controllerPresent)return;
   controllerPresent=present;releaseTouches();

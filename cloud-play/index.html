@@ -77,6 +77,57 @@ body.controller-playing #screen{max-width:none}
 #downloadFiles p{font-size:12px}
 @media(max-width:350px){#play{--key:clamp(25px,9vw,38px)}.control-side{gap:3px}.control-side .small-control{min-height:28px}}
 @media(max-height:330px){body.landscape-playing #playInfo{display:none}}
+
+/* Fullscreen: the game occupies the viewport; the pads float over it.
+   The regular dock is unchanged when exiting fullscreen. */
+body.fullscreen-playing #play{padding:0;gap:0;background:#000}
+body.fullscreen-playing #stage{
+  position:relative;display:grid;grid-template-columns:minmax(0,1fr)!important;
+  grid-template-rows:minmax(0,1fr)!important;grid-template-areas:"screen"!important;gap:0;
+}
+body.fullscreen-playing #screenHolder{width:100%;height:100%}
+body.fullscreen-playing #screen{border-radius:0}
+body.fullscreen-playing.fill-playing #screen{object-fit:fill}
+body.fullscreen-playing #play{--key:clamp(33px,min(10.5vw,8.5dvh),59px);--pad-gap:4px}
+body.fullscreen-playing.landscape-playing #play{--key:clamp(29px,min(5.7vw,13.3dvh),58px)}
+body.fullscreen-playing .control-side{
+  position:absolute;z-index:2;display:grid;grid-area:auto!important;grid-template-columns:auto!important;
+  grid-template-rows:auto auto auto!important;align-content:center;justify-items:center;
+  gap:7px;min-width:0;pointer-events:none;background:none;box-shadow:none;
+  bottom:max(13px,env(safe-area-inset-bottom));
+}
+body.fullscreen-playing.landscape-playing .control-side{
+  top:50%;bottom:auto;transform:translateY(-50%);
+}
+body.fullscreen-playing .left-pad{left:max(10px,env(safe-area-inset-left))}
+body.fullscreen-playing .right-pad{right:max(10px,env(safe-area-inset-right))}
+body.fullscreen-playing .control-side .cross,body.fullscreen-playing .control-side .face{
+  grid-column:1!important;grid-row:2!important;background:none!important;
+  border:0;box-shadow:none;pointer-events:none
+}
+body.fullscreen-playing .control-side .cross{pointer-events:auto}
+body.fullscreen-playing #play [data-bit]{
+  border:1.5px solid rgba(255,255,255,.55);border-radius:50%;
+  color:#fff;background:rgba(15,20,26,.13);box-shadow:none;
+  text-shadow:0 1px 3px #000,0 0 5px #000;pointer-events:auto;
+  transition:none;opacity:1;outline-offset:1px;
+}
+body.fullscreen-playing #play [data-bit].active{
+  background:rgba(255,255,255,.32);border-color:#fff;color:#fff;
+}
+body.fullscreen-playing .control-side .small-control{
+  grid-column:1!important;min-height:0;max-width:none!important;
+  width:var(--key);height:var(--key);padding:0;font-size:clamp(8px,1.8vw,12px);font-weight:750;
+}
+body.fullscreen-playing .control-side .small-control:first-child{grid-row:1!important;font-size:clamp(14px,3vw,20px)}
+body.fullscreen-playing .control-side .small-control:last-child{grid-row:3!important}
+#soundOverlay{display:none;position:absolute;z-index:4;left:max(8px,env(safe-area-inset-left));top:max(8px,env(safe-area-inset-top));width:38px;height:38px;margin:0;padding:0;background:#1119;border:1px solid #fff7;border-radius:50%;font-size:17px;line-height:1}
+body.fullscreen-playing #soundOverlay{display:block}
+body.fullscreen-playing #exitImmersive{z-index:4;background:#1119;border-color:#fff7;border-radius:50%}
+@media(max-height:280px) and (orientation:landscape){
+  body.fullscreen-playing.landscape-playing #play{--key:clamp(25px,11.6dvh,42px);--pad-gap:2px}
+  body.fullscreen-playing .control-side{gap:3px}
+}
 </style></head><body><main>
 <a href="../">← DS Library</a><h1>Online multiplayer</h1><p>Private rooms</p>
 <p id="status" role="status" aria-live="polite">Connecting to Firebase…</p>
@@ -85,10 +136,12 @@ body.controller-playing #screen{max-width:none}
 <section id="play" hidden>
 <div class="play-tools">
 <label for="layoutMode">Layout <select id="layoutMode"><option value="auto">Auto</option><option value="portrait">Portrait</option><option value="landscape">Landscape</option></select></label>
-<label for="videoSpeed">Video <select id="videoSpeed"><option value="auto">Auto (prefer 60 FPS)</option><option value="60">60 FPS priority</option><option value="30">30 FPS</option></select></label>
+<label for="videoSpeed">Video <select id="videoSpeed"><option value="auto">Low latency (auto)</option><option value="60">60 FPS priority</option><option value="30">30 FPS</option></select></label>
 <label for="controllerMode">Controls <select id="controllerMode"><option value="auto">Auto / Xbox</option><option value="touch">Keep touch controls</option></select></label>
-<button id="fullscreenToggle" type="button" aria-pressed="false">⛶ Fullscreen</button><button id="playInvite" type="button" hidden>Copy invite</button><button id="playLeave" type="button">Leave</button>
+<label for="fullSize">Fullscreen size <select id="fullSize"><option value="fit">Fit (no distortion)</option><option value="fill">Fill (stretch)</option></select></label>
+<button id="soundToggle" type="button" aria-pressed="true">Sound on</button><button id="fullscreenToggle" type="button" aria-pressed="false">⛶ Fullscreen</button><button id="playInvite" type="button" hidden>Copy invite</button><button id="playLeave" type="button">Leave</button>
 </div>
+<button id="soundOverlay" type="button" aria-label="Sound" aria-pressed="true" title="Sound">🔊</button>
 <button id="exitImmersive" type="button" aria-label="Exit fullscreen" title="Exit fullscreen">⤢</button>
 <p id="playInfo" aria-live="off"></p>
 <div id="stage">
@@ -98,4 +151,4 @@ body.controller-playing #screen{max-width:none}
 </div>
 <p id="stats">Waiting for cloud emulator…</p><small id="layoutHelp">Keyboard: arrows, X/A, Z/B, A/X, S/Y, Q/L, W/R, Enter/Start, Shift/Select. Touch the lower screen (right screen in landscape). Xbox: connect your controller and press any button to enter fullscreen.</small>
 </section>
-</main><script type="module" src="main.js?v=player-20261215-2"></script><script>setTimeout(()=>{const s=document.getElementById("status");if(s.textContent==="Connecting to Firebase…"){s.textContent="Could not load Firebase. Check your internet and refresh.";document.getElementById("hostHelp").textContent=s.textContent;}},20000);</script></body></html>
+</main><script type="module" src="main.js?v=immersive-audio-20261215-1"></script><script>setTimeout(()=>{const s=document.getElementById("status");if(s.textContent==="Connecting to Firebase…"){s.textContent="Could not load Firebase. Check your internet and refresh.";document.getElementById("hostHelp").textContent=s.textContent;}},20000);</script></body></html>

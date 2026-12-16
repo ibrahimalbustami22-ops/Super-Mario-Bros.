@@ -11,6 +11,7 @@ def fake_uid(req):
 
 def fake_start(self):
     if self.received!=self.size:raise server.HTTPException(409,"Game upload incomplete")
+    self.validate_system_files()
     self.stop_event=server.CTX.Event()
     count=self.count;self.video_modes=[server.CTX.Value('i',-1) for _ in range(count)]
     self.room=server.Room([server.CTX.Array('q',[0]*5) for _ in range(count)],[server.LatestFrameMailbox(server.CTX) for _ in range(count)],server.CTX.Queue(),self.stop_event,self.video_modes,idle_video=True)
@@ -253,5 +254,25 @@ def main():
                 three=c.post('/api/rooms',headers=hdr('firebase-three-host'),json={'size':512,'players':3}).json()
                 assert three['capacity']==3
                 assert c.delete('/api/rooms/'+three['code'],headers=hdr(three['key'])).status_code==204
+            assert c.post('/api/rooms',headers=hdr('firebase-mode'),json={'size':512,'mode':'bad'}).status_code==400
+            info=c.post('/api/rooms',headers=hdr('firebase-download-host'),json={'size':512,'mode':'download'}).json()
+            assert info['mode']=='download'
+            base='/api/rooms/'+info['code'];host=hdr(info['key']);folder=server.rooms[info['code']].directory
+            assert c.post(base+'/upload/0',headers=host,content=b'a'*512).status_code==200
+            assert c.post(base+'/start',headers=host).status_code==409
+            assert c.post(base+'/system/unknown.bin',headers=host,content=b'x').status_code==400
+            assert c.post(base+'/system/bios7.bin',headers=host,content=b'x'*16384).status_code==200
+            assert c.post(base+'/system/bios9.bin',headers=hdr('wrong-key'),content=b'x'*4096).status_code==403
+            assert c.post(base+'/system/bios9.bin',headers=host,content=b'x').status_code==400
+            assert c.post(base+'/system/bios9.bin',headers=host,content=b'x'*4096).status_code==200
+            assert c.post(base+'/system/firmware.bin',headers=host,content=b'x'*262144).status_code==200
+            assert c.post(base+'/start',headers=host).status_code==200
+            guest=c.post(base+'/join',headers=hdr('firebase-download-guest'),json={'invite':info['invite']}).json()
+            assert guest['mode']=='download'
+            assert c.post(base+'/system/bios7.bin',headers=hdr(guest['key']),content=b'x'*16384).status_code==403
+            assert c.post(base+'/system/bios7.bin',headers=host,content=b'x'*16384).status_code==409
+            assert c.get(base+'/status',headers=host).json()['mode']=='download'
+            assert c.delete(base,headers=host).status_code==204 and not folder.exists()
+    print("PASS: private Download Play system file upload, strict size checks, host-only access, mode handling, and cleanup.")
     print("PASS: shared-memory mailbox, H.264/JPEG stream, real codec decode, target FPS, RTT ping, keyframe recovery, immediate input release, independent controller sockets, input ordering, idle video, video credits, release watchdog, distinct screen colors, 4-seat private rooms, real loopback directed and broadcast routing, total capacity, auth and cleanup.")
 if __name__=="__main__":main()

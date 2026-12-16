@@ -11,7 +11,8 @@ let cloudReady=false;
 try{const u=new URL(cloud);cloudReady=u.protocol==='https:'&&u.pathname==='/'&&!u.username&&!u.password&&!u.search&&!u.hash;}catch{}
 let user,library,games=[],file=null,role=null,key='',code='',busy=false,version=0,inputBusy=false,dirty=true,lastInput='',lastFrame=0;
 let selection=0;const canvas=$('screen'),ctx=canvas.getContext('2d',{alpha:false});ctx.imageSmoothingEnabled=false;
-let wideLayout=false;
+let wideLayout=false,immersive=false,nativeFullscreen=false,roomMode='cartridge';
+const SYSTEM_FILES=[['bios7','bios7.bin',[16384]],['bios9','bios9.bin',[4096]],['firmware','firmware.bin',[262144,524288]]];
 const topScreen=$('topScreen'),bottomScreen=$('bottomScreen'),topCtx=topScreen.getContext('2d',{alpha:false}),bottomCtx=bottomScreen.getContext('2d',{alpha:false});
 topCtx.imageSmoothingEnabled=bottomCtx.imageSmoothingEnabled=false;
 let lastInputAt=0;const contacts=new Map(),keysDown=new Set();
@@ -22,7 +23,7 @@ let streamSocket=null,streamDecoder=null,streamReady=false,streamMode='connectin
 let pendingDisplay=null,displayRAF=0,streamTarget=60,pendingRate=0,rateSentAt=0,streamStarted=0,pingMs=null,videoAverage=null,slowSamples=0,goodSamples=0,retried60=false,lastKeyRequest=0,lastRateChange=0,lastVideoAck=null;
 function update(){
   $('host').disabled=!user||!cloudReady||!file||busy||!!role;$('join').disabled=!user||!cloudReady||busy||!!role;
-  $('game').disabled=busy||!!role;$('file').disabled=busy||!!role;$('joinCode').disabled=busy||!!role;$('playerCount').disabled=busy||!!role;
+  $('game').disabled=busy||!!role;$('file').disabled=busy||!!role;$('joinCode').disabled=busy||!!role;$('playerCount').disabled=busy||!!role;$('playMode').disabled=busy||!!role;for(const [id] of SYSTEM_FILES)$(id).disabled=busy||!!role;
 }
 function rec(k){return new Promise((resolve,reject)=>{if(!library)return reject(Error('Library unavailable'));const r=library.transaction('roms','readonly').objectStore('roms').get(k);r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);});}
 async function readLibrary(){
@@ -31,8 +32,17 @@ async function readLibrary(){
     for(const g of games){const o=document.createElement('option');o.value=g.sha256;o.textContent=g.name;$('game').append(o);}
   }catch{}
 }
-$('game').onchange=async()=>{const seq=++selection;file=null;$('file').value='';update();try{const k=$('game').value;if(!k)return;const f=await rec(k);if(seq!==selection)return;if(!(f instanceof Blob)||!f.size)throw Error('Game file not found. Select it manually.');file=f;if(user&&cloudReady)status('Game selected.');}catch(e){status(e.message);}finally{update();}};
-$('file').onchange=()=>{selection++;const f=$('file').files[0];file=f&&/\.nds$/i.test(f.name)?f:null;$('game').value='';if(file&&user&&cloudReady)status('Game selected.');update();};
+function setPlayMode(mode){$('playMode').value=mode;$('downloadFiles').hidden=mode!=='download';}
+$('playMode').onchange=()=>setPlayMode($('playMode').value);
+async function suggestDownload(game,seq,name=''){
+  // Mario Party DS has game code A8T + region. Never switch selection after another file is picked.
+  let marioParty=/mario[\s_\-]*party/i.test(name);
+  try{const header=new Uint8Array(await game.slice(12,16).arrayBuffer());marioParty ||= String.fromCharCode(...header).startsWith('A8T');}catch{}
+  if(seq!==selection||busy||role||!marioParty)return;
+  setPlayMode('download');status('Mario Party DS uses Download Play. Select your own three DS system files below.');
+}
+$('game').onchange=async()=>{const seq=++selection;file=null;$('file').value='';update();try{const k=$('game').value;if(!k)return;const f=await rec(k);if(seq!==selection)return;if(!(f instanceof Blob)||!f.size)throw Error('Game file not found. Select it manually.');file=f;if(user&&cloudReady)status('Game selected.');if($('playMode').value==='download')setPlayMode('cartridge');void suggestDownload(f,seq,games.find(g=>g.sha256===k)?.name||'');}catch(e){status(e.message);}finally{update();}};
+$('file').onchange=()=>{selection++;const f=$('file').files[0];file=f&&/\.nds$/i.test(f.name)?f:null;$('game').value='';if(file&&user&&cloudReady)status('Game selected.');setPlayMode('cartridge');if(file)void suggestDownload(file,selection,f.name);update();};
 async function api(endpoint,opts={},firebase=false){
   if(!cloudReady)throw Error('Cloud service URL has not been configured');
   const token=firebase?await user.getIdToken():key;
@@ -54,13 +64,21 @@ function play(t){
 async function host(){
   if($('host').disabled)return;
   if(!file||file.size<512||file.size>128*1024*1024){status('Choose a DS file up to 128 MB.');return;}
-  role='host';busy=true;const t=++version;update();display();
+  const mode=$('playMode').value;
+  const systemFiles=mode==='download'?SYSTEM_FILES.map(([id,name,sizes])=>({name,sizes,file:$(id).files[0]})):[];
+  for(const part of systemFiles){if(!part.file||!part.sizes.includes(part.file.size)){status('Select a valid '+part.name+' backup before creating a Download Play room.');return;}}
+  role='host';roomMode=mode;busy=true;const t=++version;update();display();
   try{
     status('Starting cloud service…');
     const players=Number($('playerCount').value);
-    const result=await (await api('/api/rooms',json({size:file.size,players}),true)).json();
+    const result=await (await api('/api/rooms',json({size:file.size,players,mode}),true)).json();
     active(t);code=result.code;key=result.key;
     const capacity=result.capacity||2;if(capacity!==players)throw Error('The cloud still has the old two-player server. Wait for its deployment.');
+    if(mode==='download'&&result.mode!=='download')throw Error('The cloud server has not deployed Download Play yet.');
+    for(const part of systemFiles){
+      status('Uploading private DS system file: '+part.name);
+      await api(endpoint('/system/'+part.name),{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:part.file});active(t);
+    }
     const chunk=512*1024;
     for(let offset=0;offset<file.size;offset+=chunk){
       active(t);status('Uploading game to private cloud session: '+Math.round(offset*100/file.size)+'%');
@@ -81,7 +99,7 @@ async function join(){
   role='guest';busy=true;const t=++version;code=invite.code;update();display();
   try{
     status('Connecting to your private cloud console…');
-    const result=await (await api(endpoint('/join'),json({invite:invite.secret}),true)).json();active(t);key=result.key;
+    const result=await (await api(endpoint('/join'),json({invite:invite.secret}),true)).json();active(t);key=result.key;roomMode=result.mode||'cartridge';
     $('roomLink').value=location.origin+location.pathname+'#room='+code+'.'+invite.secret;
     play(t);
   }catch(e){if(t===version)await end('Could not join: '+e.message);}
@@ -89,7 +107,7 @@ async function join(){
 async function end(message='Left room.'){
   const oldKey=key,oldCode=code;
   version++;closeControls();closeStream();role=null;key='';code='';busy=false;inputBusy=false;
-  resetControls();$('play').hidden=true;applyLayout();$('room').hidden=true;$('setup').hidden=false;status(message);update();
+  exitFullscreen();resetControls();$('play').hidden=true;applyLayout();roomMode='cartridge';$('room').hidden=true;$('setup').hidden=false;status(message);update();
   if(oldKey&&oldCode){try{await fetch(cloud+'/api/rooms/'+oldCode,{method:'DELETE',headers:{Authorization:'Bearer '+oldKey},cache:'no-store',referrerPolicy:'no-referrer'});}catch{}}
 }
 $('host').onclick=host;$('join').onclick=join;$('leave').onclick=()=>end();$('playLeave').onclick=()=>end();
@@ -98,14 +116,52 @@ $('playInvite').onclick=()=>$('copy').click();
 const landscapeQuery=matchMedia('(orientation: landscape)');
 const touchQuery=matchMedia('(pointer: coarse)');
 try{const pref=localStorage.getItem('ds-cloud-layout');if(['auto','portrait','landscape'].includes(pref))$('layoutMode').value=pref;}catch{}
+const playEl=$('play');
+const getFullscreen=()=>document.fullscreenElement||document.webkitFullscreenElement||null;
+function updateFullscreen(){
+  document.body.classList.toggle('fullscreen-playing',immersive&&!playEl.hidden);
+  $('fullscreenToggle').textContent=immersive?'Exit fullscreen':'⛶ Fullscreen';
+  $('fullscreenToggle').setAttribute('aria-pressed',String(immersive));
+  applyLayout();
+}
+function enterFullscreen(){
+  if(playEl.hidden||immersive)return;
+  immersive=true;resetControls();changed(true);updateFullscreen();
+  // Native fullscreen when supported; iPhone Safari can use the full-viewport CSS fallback.
+  const request=playEl.requestFullscreen||playEl.webkitRequestFullscreen;
+  if(request){try{Promise.resolve(request.call(playEl)).catch(()=>{});}catch{}}
+}
+function exitFullscreen(){
+  const wasImmersive=immersive;
+  immersive=false;nativeFullscreen=false;
+  if(getFullscreen()===playEl){const exit=document.exitFullscreen||document.webkitExitFullscreen;if(exit){try{Promise.resolve(exit.call(document)).catch(()=>{});}catch{}}}
+  if(wasImmersive){resetControls();changed(true);}
+  updateFullscreen();
+}
+function fullscreenChanged(){
+  const actual=getFullscreen()===playEl;
+  if(actual&&playEl.hidden){exitFullscreen();return;}
+  if(actual){nativeFullscreen=true;immersive=true;updateFullscreen();}
+  else if(nativeFullscreen){nativeFullscreen=false;immersive=false;resetControls();changed(true);updateFullscreen();}
+}
+$('fullscreenToggle').onclick=()=>immersive?exitFullscreen():enterFullscreen();
+document.addEventListener('fullscreenchange',fullscreenChanged);
+document.addEventListener('webkitfullscreenchange',fullscreenChanged);
+window.addEventListener('keydown',e=>{if(e.key==='Escape'&&immersive&&!getFullscreen()){e.preventDefault();exitFullscreen();}});
 function fitScreen(){
-  if(!wideLayout)return;
-  const holder=$('screenHolder'),scale=Math.min((holder.clientWidth-4)/512,holder.clientHeight/192);
-  if(scale>0)for(const c of [topScreen,bottomScreen]){c.style.width=Math.floor(256*scale)+'px';c.style.height=Math.floor(192*scale)+'px';}
+  const holder=$('screenHolder');
+  if(wideLayout){
+    const scale=Math.min((holder.clientWidth-4)/512,holder.clientHeight/192);
+    if(scale>0)for(const c of [topScreen,bottomScreen]){c.style.width=Math.floor(256*scale)+'px';c.style.height=Math.floor(192*scale)+'px';}
+    canvas.style.width=canvas.style.height='';
+  }else if(immersive){
+    const scale=Math.min(holder.clientWidth/256,holder.clientHeight/384);
+    if(scale>0){canvas.style.width=Math.floor(256*scale)+'px';canvas.style.height=Math.floor(384*scale)+'px';}
+  }else{canvas.style.width=canvas.style.height='';}
 }
 function applyLayout(){
   const mode=$('layoutMode').value;
-  const wide=!$('play').hidden&&(mode==='landscape'||(mode==='auto'&&landscapeQuery.matches&&(touchQuery.matches||window.innerHeight<650)));
+  const wide=!playEl.hidden&&(mode==='landscape'||(mode==='auto'&&landscapeQuery.matches&&(immersive||touchQuery.matches||window.innerHeight<650)));
   document.body.classList.toggle('landscape-playing',wide);
   if(wide!==wideLayout){
     resetControls();changed(true);wideLayout=wide;canvas.hidden=wide;$('landscapeScreens').hidden=!wide;
@@ -115,6 +171,7 @@ function applyLayout(){
 }
 $('layoutMode').onchange=()=>{try{localStorage.setItem('ds-cloud-layout',$('layoutMode').value);}catch{}applyLayout();};
 window.addEventListener('resize',applyLayout);
+window.visualViewport?.addEventListener('resize',applyLayout);
 landscapeQuery.addEventListener?.('change',applyLayout);
 if(typeof ResizeObserver==='function')new ResizeObserver(fitScreen).observe($('screenHolder'));
 function splitScreens(){
@@ -268,7 +325,8 @@ async function poll(t){
     const bad=players.find(p=>p.stats?.event==='error');
     if(d.stopped||bad){end('Cloud emulator stopped: '+(bad?.stats?.message||'session ended'));return;}
     const ready=s.event==='stats'||s.event==='linked';
-    status(ready?('Player '+d.player+' · '+connected+'/'+capacity+' connected. '+(connected===capacity?'All players ready. Open multiplayer in the game.':role==='host'?'Share the private invite.':'Waiting for other players.')):'Starting cloud emulator…');
+    const instruction=roomMode==='download'?(role==='host'?'Open Multiplayer in the game and create the group.':'On the DS menu, tap DS Download Play and select the host game.'):'Open multiplayer in the game.';
+    status(ready?('Player '+d.player+' · '+connected+'/'+capacity+' connected. '+(connected===capacity?'All players ready. '+instruction:role==='host'?'Share the private invite.':'Waiting for other players.')):'Starting cloud emulator…');
     const elapsed=(Date.now()-streamSample)/1000,displayFps=elapsed>0?Math.round(streamFrames/elapsed):0;streamFrames=0;streamSample=Date.now();
     if(streamReady){streamControl({type:'ping',id:Math.round(performance.now())});if(lastVideoAck!==null)streamControl({type:'video_ack',seq:lastVideoAck});}
     const emulatorRates=players.map(p=>Number(p.stats?.fps)).filter(Number.isFinite);

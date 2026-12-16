@@ -2,7 +2,7 @@
 """DS Library local multiplayer host. Independent libretro cores, loopback packet link.
 No ROMs or emulator binaries are bundled. Experimental native frontend; not certified for any game.
 """
-import argparse, ctypes as C, hashlib, io, json, mmap, multiprocessing as mp, os, platform, queue, secrets, socket, sys, time, urllib.request, zipfile, threading, signal
+import argparse, ctypes as C, hashlib, io, json, mmap, multiprocessing as mp, os, platform, queue, secrets, shutil, socket, sys, time, urllib.request, zipfile, threading, signal
 from pathlib import Path
 from collections import deque
 from fractions import Fraction
@@ -12,6 +12,7 @@ from urllib.parse import urlsplit, parse_qs
 ROOT=Path(__file__).resolve().parent
 BASE='https://buildbot.libretro.com/nightly/'
 MAX_FRAME=1024*1024
+DS_SYSTEM_FILES={"bios7.bin":(16384,), "bios9.bin":(4096,), "firmware.bin":(262144,524288)}
 
 class LatestFrameMailbox:
     """One shared-memory frame slot; overwrite stale work rather than pickle raw video."""
@@ -110,29 +111,38 @@ def download_core():
     return out
 
 class Core:
-    def __init__(self,core,rom,pid,net_port,peer_port,state,frame_q,report_q,session_dir,video_mode=None):
+    def __init__(self,core,rom,pid,net_port,peer_port,state,frame_q,report_q,session_dir,video_mode=None,download_play=False):
         self.video_mode=video_mode;self.cached_input=(0,0,0,0)
         self.pid=pid; self.state=state; self.frame_q=frame_q; self.report_q=report_q; self.net=None;self.frame_time=None; self.pixel=0;self.last_frame=0.;self.frame_count=0;self.tx=0;self.rx=0;self.drop=0;self.active=False;self.fatal='';self.last_report=0.;self.options={};self.refs=[];self.running=True;self.loaded=False;self.ready=False
         self.dir=Path(session_dir)/f'player-{pid+1}';self.dir.mkdir(parents=True,exist_ok=True);self.system_dir=Path(session_dir)/'system';self.system_dir.mkdir(exist_ok=True)
+        self.firmware_guest=download_play and pid!=0
+        if download_play:
+            source=self.system_dir;self.system_dir=self.dir/'system';self.system_dir.mkdir(exist_ok=True)
+            for name in DS_SYSTEM_FILES:shutil.copyfile(source/name,self.system_dir/name)
         self.strings={9:os.fsencode(self.system_dir),30:os.fsencode(self.dir),31:os.fsencode(self.dir),38:f'DS-Library-P{pid+1}'.encode()}
         self.overrides={b'melonds_jit_enable':b'enabled',b'melonds_mac_address_mode':b'from-username',b'melonds_render_mode':b'software',b'melonds_network_mode':b'disabled',b'melonds_screen_layout1':b'top-bottom',b'melonds_number_of_screen_layouts':b'1',b'melonds_screen_gap':b'0',b'melonds_touch_mode':b'touch',b'melonds_show_cursor':b'disabled'}
+        if download_play:
+            self.overrides.update({b'melonds_sysfile_mode':b'native',b'melonds_console_mode':b'ds',b'melonds_boot_mode':b'native' if self.firmware_guest else b'direct',b'melonds_firmware_nds_path':b'firmware.bin'})
         self.sock=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);self.sock.setsockopt(socket.SOL_SOCKET,socket.SO_RCVBUF,512*1024);self.sock.bind(('127.0.0.1',net_port));self.sock.setblocking(False)
         # Cloud workers receive all room ports; legacy two-console LAN host can still pass one peer port.
         self.peers={i:('127.0.0.1',port) for i,port in enumerate(peer_port) if i!=pid} if isinstance(peer_port,(tuple,list)) else {1-pid:('127.0.0.1',peer_port)}
         self.peer_ids={address:i for i,address in self.peers.items()}
         self.lib=C.CDLL(str(core));self.configure_abi();self.attach_callbacks()
-        self.rom=Path(rom);self.rom_path=os.fsencode(self.rom);self.lib.retro_init();self.inited=True
+        self.rom=None if self.firmware_guest else Path(rom);self.rom_path=os.fsencode(self.rom) if self.rom else None;self.lib.retro_init();self.inited=True
         sysinfo=System();self.lib.retro_get_system_info(C.byref(sysinfo));self.info=sysinfo
         if not self.net or not self.net.start or not self.net.receive: raise RuntimeError('This native core does not expose libretro netpacket support. Use a newer melonDS DS build.')
         self.game_data=None;self.rom_mapping=None
-        if not sysinfo.need_fullpath:
-            # Read-only cartridge pages are shared by the 2–4 native processes, avoiding repeated heap copies.
-            with self.rom.open('rb') as f:self.rom_mapping=mmap.mmap(f.fileno(),0,access=mmap.ACCESS_COPY)
-            self.game_data=C.c_char.from_buffer(self.rom_mapping);data=C.addressof(self.game_data);size=len(self.rom_mapping)
-        else: data=None;size=0
-        self.game=Game(self.rom_path,data,size,None)
+        self.game=None
+        if not self.firmware_guest:
+            if not sysinfo.need_fullpath:
+                # Shared cartridge pages are mapped rather than copied.
+                with self.rom.open('rb') as f:self.rom_mapping=mmap.mmap(f.fileno(),0,access=mmap.ACCESS_COPY)
+                self.game_data=C.c_char.from_buffer(self.rom_mapping);data=C.addressof(self.game_data);size=len(self.rom_mapping)
+            else: data=None;size=0
+            self.game=Game(self.rom_path,data,size,None)
         self.lib.retro_set_controller_port_device(0,1)
-        if not self.lib.retro_load_game(C.byref(self.game)): raise RuntimeError('Native core could not load this game. Check core version and ROM.')
+        if not self.lib.retro_load_game(C.byref(self.game) if self.game is not None else None):
+            raise RuntimeError('Could not boot the DS menu. Use valid bootable DS BIOS and firmware dumps.' if self.firmware_guest else 'Native core could not load this game. Check core version and ROM.')
         self.loaded=True
         av=AV();self.lib.retro_get_system_av_info(C.byref(av));self.fps=av.timing.fps if 20<=av.timing.fps<=120 else 59.8261
         self.savefile=self.dir/'battery.srm';self.load_battery()
@@ -295,9 +305,9 @@ class Core:
         if self.rom_mapping is not None:
             self.game_data=None;self.rom_mapping.close();self.rom_mapping=None
 
-def worker(core,rom,pid,port,other,state,frames,reports,folder,barrier,stop,video_mode=None):
+def worker(core,rom,pid,port,other,state,frames,reports,folder,barrier,stop,video_mode=None,download_play=False):
     obj=None
-    try:obj=Core(core,rom,pid,port,other,state,frames,reports,folder,video_mode);obj.run(barrier,stop)
+    try:obj=Core(core,rom,pid,port,other,state,frames,reports,folder,video_mode,download_play);obj.run(barrier,stop)
     except BaseException as e:
         try:reports.put(dict(player=pid+1,event='error',message=str(e)),timeout=1)
         except Exception:pass

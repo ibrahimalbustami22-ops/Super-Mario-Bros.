@@ -5,7 +5,7 @@ from collections import deque
 from pathlib import Path
 from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from native_host import Room, worker, free_ports, LatestFrameMailbox
+from native_host import Room, worker, free_ports, LatestFrameMailbox, DS_SYSTEM_FILES
 
 PROJECT=os.getenv("FIREBASE_PROJECT_ID","nintendo-ds-online")
 ORIGIN=os.getenv("APP_ORIGIN","https://ibrahimalbustami22-ops.github.io")
@@ -52,16 +52,19 @@ def equal(a,b):
     return isinstance(a,str) and isinstance(b,str) and hmac.compare_digest(a,b)
 
 class Session:
-    def __init__(self,uid,size,count=2):
+    def __init__(self,uid,size,count=2,mode="cartridge"):
         self.code=secrets.token_hex(16);self.host=uid;self.count=count;self.players=[uid]+[None]*(count-1)
         self.invite=secrets.token_urlsafe(24);self.keys=[secrets.token_urlsafe(32) for _ in range(count)]
-        self.size=size;self.received=0
+        self.size=size;self.received=0;self.mode=mode
         self.directory=Path(tempfile.mkdtemp(prefix="ds-room-"));self.rom=self.directory/"game.nds";self.rom.touch()
         self.created=time.monotonic();self.seen=[self.created]+[None]*(count-1);self.last_frame=[0.]*count;self.last_input=[0.]*count;self.last_input_seq=[-1]*count;self.control_epoch=[0]*count
         self.room=None;self.processes=[];self.stop_event=None;self.mutex=threading.RLock();self.closed=False
+    def validate_system_files(self):
+        if self.mode=="download" and any(not (self.directory/"system"/name).is_file() or (self.directory/"system"/name).stat().st_size not in sizes for name,sizes in DS_SYSTEM_FILES.items()):raise HTTPException(409,"Download Play requires all three DS system files")
     def start(self):
         if self.room:return
         if self.received!=self.size:raise HTTPException(409,"Game upload is incomplete")
+        self.validate_system_files()
         if not CORE.is_file():raise HTTPException(503,"Native emulator is not installed")
         self.stop_event=CTX.Event();states=[CTX.Array("q",[0,0,0,0,0],lock=True) for _ in range(self.count)]
         frames=[LatestFrameMailbox(CTX) for _ in range(self.count)];reports=CTX.Queue(100);self.barrier=barrier=CTX.Barrier(self.count);ports=tuple(free_ports(self.count))
@@ -69,7 +72,7 @@ class Session:
         self.room=Room(states,frames,reports,self.stop_event,self.video_modes,idle_video=True)
         try:
             for i in range(self.count):
-                p=CTX.Process(target=worker,args=(str(CORE),str(self.rom),i,ports[i],ports,states[i],frames[i],reports,str(self.directory),barrier,self.stop_event,self.video_modes[i]))
+                p=CTX.Process(target=worker,args=(str(CORE),str(self.rom),i,ports[i],ports,states[i],frames[i],reports,str(self.directory),barrier,self.stop_event,self.video_modes[i],self.mode=="download"))
                 p.start();self.processes.append(p)
         except BaseException:
             self.stop_event.set();raise
@@ -181,7 +184,8 @@ async def body_json(req,limit=2048):
 @app.post("/api/rooms")
 async def create_room(req:Request):
     uid=await asyncio.to_thread(firebase_uid,req);d=await body_json(req)
-    n=d.get("size");count=d.get("players",2)
+    n=d.get("size");count=d.get("players",2);mode=d.get("mode","cartridge")
+    if mode not in ("cartridge","download"):raise HTTPException(400,"Invalid multiplayer mode")
     if type(count) is not int or not 2<=count<=4:raise HTTPException(400,"Choose 2, 3, or 4 total players")
     if count>MAX_CONSOLES:raise HTTPException(503,"This cloud host currently supports fewer consoles")
     if type(n) is not int or not 512<=n<=MAX_BYTES:raise HTTPException(400,"Choose a DS file between 512 bytes and 128 MB")
@@ -189,8 +193,8 @@ async def create_room(req:Request):
     with lock:
         if any(s.host==uid for s in rooms.values()):raise HTTPException(409,"You already have a room. Leave it or wait for it to expire.")
         if len(rooms)>=MAX_ROOMS or sum(room.count for room in rooms.values())+count>MAX_CONSOLES:raise HTTPException(503,"Cloud host is busy. Try a smaller room or wait until another game ends.")
-        s=Session(uid,n,count);rooms[s.code]=s
-    return {"code":s.code,"key":s.keys[0],"invite":s.invite,"player":1,"capacity":s.count}
+        s=Session(uid,n,count,mode);rooms[s.code]=s
+    return {"code":s.code,"key":s.keys[0],"invite":s.invite,"player":1,"capacity":s.count,"mode":s.mode}
 
 @app.post("/api/rooms/{code}/upload/{offset}")
 async def upload(code:str,offset:int,req:Request):
@@ -202,6 +206,19 @@ async def upload(code:str,offset:int,req:Request):
         with s.rom.open("ab") as f:f.write(raw)
         s.received+=len(raw)
         return {"received":s.received}
+
+@app.post("/api/rooms/{code}/system/{name}")
+async def upload_system(code:str,name:str,req:Request):
+    s,_=player(req,code,True)
+    sizes=DS_SYSTEM_FILES.get(name)
+    if not sizes:raise HTTPException(400,"Unknown DS system file")
+    raw=await bounded_body(req,max(sizes))
+    if len(raw) not in sizes:raise HTTPException(400,"Incorrect size for "+name)
+    with s.mutex:
+        if s.closed or s.room or s.mode!="download":raise HTTPException(409,"System files are accepted only before starting a Download Play room")
+        directory=s.directory/"system";directory.mkdir(exist_ok=True)
+        tmp=directory/(name+".tmp");tmp.write_bytes(raw);tmp.replace(directory/name)
+    return {"received":len(raw)}
 
 @app.post("/api/rooms/{code}/start")
 def start(code:str,req:Request):
@@ -226,7 +243,7 @@ async def join(code:str,req:Request):
             i=next((i for i in range(1,s.count) if s.players[i] is None),None)
             if i is None:raise HTTPException(409,"Room is full. Ask a player to leave or wait 30 seconds after they disconnect.")
         s.players[i]=uid;s.seen[i]=now
-        return {"key":s.keys[i],"player":i+1,"capacity":s.count}
+        return {"key":s.keys[i],"player":i+1,"capacity":s.count,"mode":s.mode}
 
 @app.get("/api/rooms/{code}/frame")
 def frame(code:str,req:Request):
@@ -248,7 +265,7 @@ def status(code:str,req:Request):
         players=[{"player":j+1,"connected":uid is not None,"stats":dict(s.room.stats[j]) if s.room else {}} for j,uid in enumerate(s.players)]
         peer=next((p["stats"] for p in players if p["player"]!=i+1 and p["connected"]),{})
         if s.room and any(p.exitcode not in (None,0) for p in s.processes):s.stop_event.set()
-        return {"player":i+1,"capacity":s.count,"connected":connected,"players":players,"stopped":bool(s.stop_event and s.stop_event.is_set()),"stats":players[i]["stats"],"peer":peer,"guest":connected>1}
+        return {"player":i+1,"capacity":s.count,"mode":s.mode,"connected":connected,"players":players,"stopped":bool(s.stop_event and s.stop_event.is_set()),"stats":players[i]["stats"],"peer":peer,"guest":connected>1}
 
 def apply_input(s,i,d,token):
     if not isinstance(d,dict):raise HTTPException(400,"Expected JSON input")

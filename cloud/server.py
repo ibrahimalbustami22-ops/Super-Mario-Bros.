@@ -11,6 +11,8 @@ PROJECT=os.getenv("FIREBASE_PROJECT_ID","nintendo-ds-online")
 ORIGIN=os.getenv("APP_ORIGIN","https://ibrahimalbustami22-ops.github.io")
 CORE=Path(os.getenv("CORE_PATH","/app/core/melondsds_libretro.so"))
 MAX_ROOMS=max(1,min(4,int(os.getenv("MAX_ROOMS","1"))))
+# Reserve every native console upfront, so four-player rooms cannot overload another room.
+MAX_CONSOLES=max(2,min(8,int(os.getenv("MAX_CONSOLES","4"))))
 MAX_BYTES=128*1024*1024
 CHUNK=4*1024*1024
 IDLE=120
@@ -50,34 +52,35 @@ def equal(a,b):
     return isinstance(a,str) and isinstance(b,str) and hmac.compare_digest(a,b)
 
 class Session:
-    def __init__(self,uid,size):
-        self.code=secrets.token_hex(16);self.host=uid;self.guest=None
-        self.invite=secrets.token_urlsafe(24);self.keys=[secrets.token_urlsafe(32),secrets.token_urlsafe(32)]
+    def __init__(self,uid,size,count=2):
+        self.code=secrets.token_hex(16);self.host=uid;self.count=count;self.players=[uid]+[None]*(count-1)
+        self.invite=secrets.token_urlsafe(24);self.keys=[secrets.token_urlsafe(32) for _ in range(count)]
         self.size=size;self.received=0
         self.directory=Path(tempfile.mkdtemp(prefix="ds-room-"));self.rom=self.directory/"game.nds";self.rom.touch()
-        self.created=time.monotonic();self.seen=[self.created,None];self.last_frame=[0.,0.];self.last_input=[0.,0.];self.last_input_seq=[-1,-1];self.control_epoch=[0,0]
+        self.created=time.monotonic();self.seen=[self.created]+[None]*(count-1);self.last_frame=[0.]*count;self.last_input=[0.]*count;self.last_input_seq=[-1]*count;self.control_epoch=[0]*count
         self.room=None;self.processes=[];self.stop_event=None;self.mutex=threading.RLock();self.closed=False
     def start(self):
         if self.room:return
         if self.received!=self.size:raise HTTPException(409,"Game upload is incomplete")
         if not CORE.is_file():raise HTTPException(503,"Native emulator is not installed")
-        self.stop_event=CTX.Event();states=[CTX.Array("q",[0,0,0,0,0],lock=True) for _ in range(2)]
-        frames=[LatestFrameMailbox(CTX) for _ in range(2)];reports=CTX.Queue(100);self.barrier=barrier=CTX.Barrier(2);ports=free_ports()
-        self.video_modes=[CTX.Value('i',-1) for _ in range(2)]
+        self.stop_event=CTX.Event();states=[CTX.Array("q",[0,0,0,0,0],lock=True) for _ in range(self.count)]
+        frames=[LatestFrameMailbox(CTX) for _ in range(self.count)];reports=CTX.Queue(100);self.barrier=barrier=CTX.Barrier(self.count);ports=tuple(free_ports(self.count))
+        self.video_modes=[CTX.Value('i',-1) for _ in range(self.count)]
         self.room=Room(states,frames,reports,self.stop_event,self.video_modes,idle_video=True)
         try:
-            for i in range(2):
-                p=CTX.Process(target=worker,args=(str(CORE),str(self.rom),i,ports[i],ports[1-i],states[i],frames[i],reports,str(self.directory),barrier,self.stop_event,self.video_modes[i]))
+            for i in range(self.count):
+                p=CTX.Process(target=worker,args=(str(CORE),str(self.rom),i,ports[i],ports,states[i],frames[i],reports,str(self.directory),barrier,self.stop_event,self.video_modes[i]))
                 p.start();self.processes.append(p)
         except BaseException:
             self.stop_event.set();raise
-    def release_guest(self):
-        # Called with mutex held. Keep Player 1 and both running consoles alive.
-        self.guest=None;self.seen[1]=None;self.keys[1]=secrets.token_urlsafe(32)
-        self.last_frame[1]=0.;self.last_input[1]=0.;self.last_input_seq[1]=-1;self.control_epoch[1]+=1
+    def release_guest(self,i):
+        # Guests occupy independent seats. Invalidate only that seat's key, video, and inputs.
+        if not 1<=i<self.count:return
+        self.players[i]=None;self.seen[i]=None;self.keys[i]=secrets.token_urlsafe(32)
+        self.last_frame[i]=0.;self.last_input[i]=0.;self.last_input_seq[i]=-1;self.control_epoch[i]+=1
         if self.room:
-            self.room.select_stream(1,-1)
-            with self.room.states[1].get_lock():self.room.states[1][:]=[0,0,0,0,0]
+            self.room.select_stream(i,-1)
+            with self.room.states[i].get_lock():self.room.states[i][:]=[0,0,0,0,0]
     def terminate(self):
         with self.mutex:
             self.closed=True
@@ -116,7 +119,7 @@ def player_token(code,token,host_only=False):
     with s.mutex:
         if s.closed:raise HTTPException(404,"Room closed")
         i=next((i for i,k in enumerate(s.keys) if equal(k,token)),None)
-        if i is None or (host_only and i!=0) or (i==1 and not s.guest):raise HTTPException(403,"Private player key not accepted")
+        if i is None or (host_only and i!=0) or (s.players[i] is None):raise HTTPException(403,"Private player key not accepted")
         s.seen[i]=time.monotonic()
     return s,i
 
@@ -126,7 +129,8 @@ def sweep():
     for s in sessions:
         with s.mutex:
             if s.closed:continue
-            if s.guest and s.seen[1] is not None and now-s.seen[1]>GUEST_IDLE:s.release_guest()
+            for i in range(1,s.count):
+                if s.players[i] and s.seen[i] is not None and now-s.seen[i]>GUEST_IDLE:s.release_guest(i)
             expired=now-s.created>MAX_LIFETIME or now-s.seen[0]>IDLE
             if not expired and s.stop_event and s.stop_event.is_set():
                 expired=now-max(t for t in s.seen if t is not None)>15
@@ -158,7 +162,7 @@ async def privacy(req,call_next):
 
 @app.get("/")
 def health():
-    return {"service":"DS Library cloud multiplayer","coreReady":CORE.is_file()}
+    return {"service":"DS Library cloud multiplayer","coreReady":CORE.is_file(),"maxPlayers":min(4,MAX_CONSOLES)}
 
 async def bounded_body(req,limit):
     raw=bytearray()
@@ -177,14 +181,16 @@ async def body_json(req,limit=2048):
 @app.post("/api/rooms")
 async def create_room(req:Request):
     uid=await asyncio.to_thread(firebase_uid,req);d=await body_json(req)
-    n=d.get("size")
+    n=d.get("size");count=d.get("players",2)
+    if type(count) is not int or not 2<=count<=4:raise HTTPException(400,"Choose 2, 3, or 4 total players")
+    if count>MAX_CONSOLES:raise HTTPException(503,"This cloud host currently supports fewer consoles")
     if type(n) is not int or not 512<=n<=MAX_BYTES:raise HTTPException(400,"Choose a DS file between 512 bytes and 128 MB")
     if not CORE.is_file():raise HTTPException(503,"Cloud emulator not ready")
     with lock:
         if any(s.host==uid for s in rooms.values()):raise HTTPException(409,"You already have a room. Leave it or wait for it to expire.")
-        if len(rooms)>=MAX_ROOMS:raise HTTPException(503,"Cloud host is busy. Try again after the current game ends.")
-        s=Session(uid,n);rooms[s.code]=s
-    return {"code":s.code,"key":s.keys[0],"invite":s.invite}
+        if len(rooms)>=MAX_ROOMS or sum(room.count for room in rooms.values())+count>MAX_CONSOLES:raise HTTPException(503,"Cloud host is busy. Try a smaller room or wait until another game ends.")
+        s=Session(uid,n,count);rooms[s.code]=s
+    return {"code":s.code,"key":s.keys[0],"invite":s.invite,"player":1,"capacity":s.count}
 
 @app.post("/api/rooms/{code}/upload/{offset}")
 async def upload(code:str,offset:int,req:Request):
@@ -211,11 +217,16 @@ async def join(code:str,req:Request):
     with s.mutex:
         if s.closed or not s.room or s.stop_event.is_set() or not equal(s.invite,d.get("invite")):raise HTTPException(403,"Invite invalid or room not ready")
         if uid==s.host:raise HTTPException(409,"Host and guest need separate browser sessions")
-        if s.guest and s.guest!=uid:
-            if s.seen[1] is not None and time.monotonic()-s.seen[1]>GUEST_IDLE:s.release_guest()
-            else:raise HTTPException(409,"Player 2 is already connected. Have them leave, or wait 30 seconds after they disconnect.")
-        s.guest=uid;s.seen[1]=time.monotonic()
-        return {"key":s.keys[1],"player":2}
+        now=time.monotonic()
+        for i in range(1,s.count):
+            if s.players[i] and s.seen[i] is not None and now-s.seen[i]>GUEST_IDLE:s.release_guest(i)
+        if uid in s.players:
+            i=s.players.index(uid);s.release_guest(i) # New connection, new sequence and key.
+        else:
+            i=next((i for i in range(1,s.count) if s.players[i] is None),None)
+            if i is None:raise HTTPException(409,"Room is full. Ask a player to leave or wait 30 seconds after they disconnect.")
+        s.players[i]=uid;s.seen[i]=now
+        return {"key":s.keys[i],"player":i+1,"capacity":s.count}
 
 @app.get("/api/rooms/{code}/frame")
 def frame(code:str,req:Request):
@@ -232,9 +243,12 @@ def frame(code:str,req:Request):
 @app.get("/api/rooms/{code}/status")
 def status(code:str,req:Request):
     s,i=player(req,code)
-    if not s.room:return {"player":i+1,"stopped":False,"stats":{},"peer":{},"guest":False}
-    if any(p.exitcode not in (None,0) for p in s.processes):s.stop_event.set()
-    return {"player":i+1,"stopped":s.stop_event.is_set(),"stats":dict(s.room.stats[i]),"peer":dict(s.room.stats[1-i]),"guest":s.guest is not None}
+    with s.mutex:
+        connected=sum(uid is not None for uid in s.players)
+        players=[{"player":j+1,"connected":uid is not None,"stats":dict(s.room.stats[j]) if s.room else {}} for j,uid in enumerate(s.players)]
+        peer=next((p["stats"] for p in players if p["player"]!=i+1 and p["connected"]),{})
+        if s.room and any(p.exitcode not in (None,0) for p in s.processes):s.stop_event.set()
+        return {"player":i+1,"capacity":s.count,"connected":connected,"players":players,"stopped":bool(s.stop_event and s.stop_event.is_set()),"stats":players[i]["stats"],"peer":peer,"guest":connected>1}
 
 def apply_input(s,i,d,token):
     if not isinstance(d,dict):raise HTTPException(400,"Expected JSON input")
@@ -244,7 +258,7 @@ def apply_input(s,i,d,token):
     if seq is not None and (type(seq) is not int or not 0<=seq<=2**53-1):raise HTTPException(400,"Invalid input sequence")
     now=time.monotonic()
     with s.mutex:
-        if s.closed or not equal(token,s.keys[i]) or (i==1 and not s.guest):raise HTTPException(403,"Private player key not accepted")
+        if s.closed or not equal(token,s.keys[i]) or (s.players[i] is None):raise HTTPException(403,"Private player key not accepted")
         if not s.room:raise HTTPException(409,"Game not started")
         # Ordered snapshots prevent old HTTP/stream inputs overriding a newer control message.
         if seq is None:
@@ -325,7 +339,7 @@ async def stream(ws:WebSocket,code:str):
         want_h264=requested=="h264" and stream_room.video_modes is not None
         epoch=stream_room.select_stream(i,int(want_h264))
         flow=want_h264 and data.get("flow")==1
-        in_flight=deque();credit=8;rtt=None
+        in_flight=deque();credit=8;rtt_samples=deque(maxlen=120)
         if requested is None:await ws.send_json({"ready":True})
         else:await ws.send_json({"ready":True,"codec":"h264" if want_h264 else "jpeg",**({"flow":1} if flow else {})})
         send_lock=asyncio.Lock()
@@ -367,7 +381,7 @@ async def stream(ws:WebSocket,code:str):
                     await send_bytes_safe(img);last=version
                 await asyncio.sleep(.005 if mode==1 else .012)
         async def receive_inputs():
-            nonlocal credit,rtt
+            nonlocal credit
             last_ping=0.;last_rate=0.;last_request=0.;window_start=time.monotonic();messages=0
             while True:
                 raw=await ws.receive_text()
@@ -385,8 +399,9 @@ async def stream(ws:WebSocket,code:str):
                         while in_flight and in_flight[0][0]<=ack:
                             _,sent_at=in_flight.popleft();sample=now-sent_at
                         if sample is not None:
-                            rtt=sample if rtt is None else .2*sample+.8*rtt
-                            credit=max(6,min(14,math.ceil(rtt*60)+3))
+                            rtt_samples.append(sample)
+                            # Don't enlarge the window because of congestion-induced latency.
+                            credit=max(4,min(14,math.ceil(min(rtt_samples)*60)+3))
                 elif kind=='ping':
                     ident=data.get('id')
                     if type(ident) is int and 0<=ident<=2**53 and now-last_ping>=.2:
@@ -417,5 +432,5 @@ def leave(code:str,req:Request):
     if i==0:retire(s)
     else:
         with s.mutex:
-            if equal(auth_header(req),s.keys[1]):s.release_guest()
+            if equal(auth_header(req),s.keys[i]):s.release_guest(i)
     return Response(status_code=204)

@@ -1,5 +1,5 @@
 """API tests with a fake native core. No commercial ROMs or live Firebase credentials needed."""
-import os, tempfile, time, threading
+import os, tempfile, time, threading, socket, ctypes as C
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -12,19 +12,46 @@ def fake_uid(req):
 def fake_start(self):
     if self.received!=self.size:raise server.HTTPException(409,"Game upload incomplete")
     self.stop_event=server.CTX.Event()
-    self.video_modes=[server.CTX.Value('i',0) for _ in range(2)]
-    self.room=server.Room([server.CTX.Array("q",[0]*5),server.CTX.Array("q",[0]*5)],[server.LatestFrameMailbox(server.CTX),server.LatestFrameMailbox(server.CTX)],server.CTX.Queue(),self.stop_event,self.video_modes,idle_video=True)
+    count=self.count;self.video_modes=[server.CTX.Value('i',-1) for _ in range(count)]
+    self.room=server.Room([server.CTX.Array('q',[0]*5) for _ in range(count)],[server.LatestFrameMailbox(server.CTX) for _ in range(count)],server.CTX.Queue(),self.stop_event,self.video_modes,idle_video=True)
+    assert self.room.modes==[-1]*count
     # Fake initial images are supplied only after selecting JPEG for tests.
-    self.room.ensure_jpeg(0);self.room.ensure_jpeg(1)
+    for i in range(count):self.room.ensure_jpeg(i)
     with self.room.cv:
-        self.room.images=[b"one",b"two"];self.room.versions=[1,1];self.room.stats=[{"fps":60},{"fps":60}]
+        self.room.images=[b'one',b'two',b'three',b'four'][:count];self.room.versions=[1]*count;self.room.stats=[{'fps':60} for _ in range(count)]
 
 def hdr(k):return {"Authorization":"Bearer "+k}
 
 def mailbox_writer(mailbox):
     for i in range(3):mailbox.put((bytes([i])*16,2,2,8,1))
 
+def test_loopback_mesh():
+    # Exercise the real native frontend's packet callbacks using four loopback sockets.
+    from native_host import Core
+    sockets=[socket.socket(socket.AF_INET,socket.SOCK_DGRAM) for _ in range(4)]
+    try:
+        for sock in sockets:sock.bind(('127.0.0.1',0));sock.setblocking(False)
+        addresses=[sock.getsockname() for sock in sockets];cores=[];received=[[] for _ in sockets];connected=[]
+        for i,sock in enumerate(sockets):
+            core=Core.__new__(Core);core.pid=i;core.sock=sock
+            core.peers={j:addr for j,addr in enumerate(addresses) if j!=i};core.peer_ids={a:j for j,a in core.peers.items()}
+            core.active=True;core.tx=core.rx=core.drop=0
+            core.net=SimpleNamespace(receive=lambda p,n,sender,seat=i:received[seat].append((sender,C.string_at(p,n))),start=lambda *args:None,connected=lambda j:connected.append(j) or True)
+            core.send_cb=None;core.receive_cb=None;cores.append(core)
+        cores[0].start_network();assert connected==[1,2,3]
+        data=C.create_string_buffer(b'broadcast')
+        cores[2].send(0,data,9,0xFFFF)
+        for core in cores:core.receive()
+        assert received==[[(2,b'broadcast')],[(2,b'broadcast')],[],[(2,b'broadcast')]],received
+        direct=C.create_string_buffer(b'direct')
+        cores[3].send(0,direct,6,1)
+        for core in cores:core.receive()
+        assert received[1][-1]==(3,b'direct') and len(received[0])==1 and len(received[2])==0 and len(received[3])==1
+    finally:
+        for sock in sockets:sock.close()
+
 def main():
+    test_loopback_mesh()
     mailbox=server.LatestFrameMailbox(server.CTX,1024);p=server.CTX.Process(target=mailbox_writer,args=(mailbox,));p.start();p.join(5)
     assert p.exitcode==0
     assert mailbox.get(timeout=1)==(bytes([2])*16,2,2,8,1)
@@ -188,5 +215,43 @@ def main():
             assert c.delete(base,headers=host).status_code==204
             assert not folder.exists() and not server.rooms
             assert c.get(base+"/status",headers=host).status_code==404
-    print("PASS: shared-memory mailbox, H.264/JPEG stream, real codec decode, target FPS, RTT ping, keyframe recovery, immediate input release, independent controller sockets, input ordering, idle video, video credits, release watchdog, distinct screen colors, auth and cleanup.")
+            # Four seats in one private room; verify unique auth, video, controls, and selective reconnect.
+            with patch.object(server,"MAX_ROOMS",2),patch.object(server,"MAX_CONSOLES",4):
+                r=c.post('/api/rooms',headers=hdr('firebase-four-host'),json={'size':512,'players':4})
+                assert r.status_code==200,r.text
+                info=r.json();assert info['capacity']==4
+                base='/api/rooms/'+info['code'];host=hdr(info['key']);sess=server.rooms[info['code']]
+                assert c.post('/api/rooms',headers=hdr('firebase-other'),json={'size':512,'players':2}).status_code==503
+                assert c.post(base+'/upload/0',headers=host,content=b'a'*512).status_code==200
+                assert c.post(base+'/start',headers=host).status_code==200
+                seats=[host]
+                for i in range(2,5):
+                    joined=c.post(base+'/join',headers=hdr('firebase-four-'+str(i)),json={'invite':info['invite']})
+                    assert joined.status_code==200 and joined.json()['player']==i,joined.text
+                    seats.append(hdr(joined.json()['key']))
+                assert len({h['Authorization'] for h in seats})==4
+                assert c.post(base+'/join',headers=hdr('firebase-five'),json={'invite':info['invite']}).status_code==409
+                for i,h in enumerate(seats):
+                    state=c.get(base+'/status',headers=h).json()
+                    assert state['player']==i+1 and state['capacity']==state['connected']==4 and len(state['players'])==4
+                    assert c.get(base+'/frame',headers=h).content==[b'one',b'two',b'three',b'four'][i]
+                    assert c.post(base+'/input',headers=h,json={'mask':1<<i,'x':0,'y':0,'touch':False,'seq':1}).status_code==204
+                assert [s[0] for s in sess.room.states]==[1,2,4,8]
+                assert c.delete(base,headers=seats[2]).status_code==204
+                assert [s[0] for s in sess.room.states]==[1,2,0,8]
+                assert sess.video_modes[2].value==-1
+                assert c.get(base+'/status',headers=seats[2]).status_code==403
+                assert c.get(base+'/status',headers=seats[3]).json()['connected']==3
+                joined=c.post(base+'/join',headers=hdr('firebase-replacement'),json={'invite':info['invite']})
+                assert joined.status_code==200 and joined.json()['player']==3
+                replacement=hdr(joined.json()['key']);assert replacement!=seats[2]
+                assert c.post(base+'/input',headers=replacement,json={'mask':16,'x':0,'y':0,'touch':False,'seq':1}).status_code==204
+                assert sess.room.states[2][0]==16
+                assert c.delete(base,headers=host).status_code==204 and not server.rooms
+                # Also support exactly three seats and reject invalid capacities.
+                assert c.post('/api/rooms',headers=hdr('firebase-invalid'),json={'size':512,'players':5}).status_code==400
+                three=c.post('/api/rooms',headers=hdr('firebase-three-host'),json={'size':512,'players':3}).json()
+                assert three['capacity']==3
+                assert c.delete('/api/rooms/'+three['code'],headers=hdr(three['key'])).status_code==204
+    print("PASS: shared-memory mailbox, H.264/JPEG stream, real codec decode, target FPS, RTT ping, keyframe recovery, immediate input release, independent controller sockets, input ordering, idle video, video credits, release watchdog, distinct screen colors, 4-seat private rooms, real loopback directed and broadcast routing, total capacity, auth and cleanup.")
 if __name__=="__main__":main()

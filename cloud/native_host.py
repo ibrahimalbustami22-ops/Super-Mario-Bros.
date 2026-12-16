@@ -2,7 +2,7 @@
 """DS Library local multiplayer host. Independent libretro cores, loopback packet link.
 No ROMs or emulator binaries are bundled. Experimental native frontend; not certified for any game.
 """
-import argparse, ctypes as C, hashlib, io, json, multiprocessing as mp, os, platform, queue, secrets, socket, sys, time, urllib.request, zipfile, threading, signal
+import argparse, ctypes as C, hashlib, io, json, mmap, multiprocessing as mp, os, platform, queue, secrets, socket, sys, time, urllib.request, zipfile, threading, signal
 from pathlib import Path
 from collections import deque
 from fractions import Fraction
@@ -116,13 +116,19 @@ class Core:
         self.dir=Path(session_dir)/f'player-{pid+1}';self.dir.mkdir(parents=True,exist_ok=True);self.system_dir=Path(session_dir)/'system';self.system_dir.mkdir(exist_ok=True)
         self.strings={9:os.fsencode(self.system_dir),30:os.fsencode(self.dir),31:os.fsencode(self.dir),38:f'DS-Library-P{pid+1}'.encode()}
         self.overrides={b'melonds_jit_enable':b'enabled',b'melonds_mac_address_mode':b'from-username',b'melonds_render_mode':b'software',b'melonds_network_mode':b'disabled',b'melonds_screen_layout1':b'top-bottom',b'melonds_number_of_screen_layouts':b'1',b'melonds_screen_gap':b'0',b'melonds_touch_mode':b'touch',b'melonds_show_cursor':b'disabled'}
-        self.sock=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);self.sock.setsockopt(socket.SOL_SOCKET,socket.SO_RCVBUF,512*1024);self.sock.bind(('127.0.0.1',net_port));self.sock.setblocking(False);self.peer=('127.0.0.1',peer_port)
+        self.sock=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);self.sock.setsockopt(socket.SOL_SOCKET,socket.SO_RCVBUF,512*1024);self.sock.bind(('127.0.0.1',net_port));self.sock.setblocking(False)
+        # Cloud workers receive all room ports; legacy two-console LAN host can still pass one peer port.
+        self.peers={i:('127.0.0.1',port) for i,port in enumerate(peer_port) if i!=pid} if isinstance(peer_port,(tuple,list)) else {1-pid:('127.0.0.1',peer_port)}
+        self.peer_ids={address:i for i,address in self.peers.items()}
         self.lib=C.CDLL(str(core));self.configure_abi();self.attach_callbacks()
         self.rom=Path(rom);self.rom_path=os.fsencode(self.rom);self.lib.retro_init();self.inited=True
         sysinfo=System();self.lib.retro_get_system_info(C.byref(sysinfo));self.info=sysinfo
         if not self.net or not self.net.start or not self.net.receive: raise RuntimeError('This native core does not expose libretro netpacket support. Use a newer melonDS DS build.')
-        self.game_data=None
-        if not sysinfo.need_fullpath: self.game_data=C.create_string_buffer(self.rom.read_bytes());data=C.addressof(self.game_data);size=self.rom.stat().st_size
+        self.game_data=None;self.rom_mapping=None
+        if not sysinfo.need_fullpath:
+            # Read-only cartridge pages are shared by the 2–4 native processes, avoiding repeated heap copies.
+            with self.rom.open('rb') as f:self.rom_mapping=mmap.mmap(f.fileno(),0,access=mmap.ACCESS_COPY)
+            self.game_data=C.c_char.from_buffer(self.rom_mapping);data=C.addressof(self.game_data);size=len(self.rom_mapping)
         else: data=None;size=0
         self.game=Game(self.rom_path,data,size,None)
         self.lib.retro_set_controller_port_device(0,1)
@@ -224,20 +230,26 @@ class Core:
     def send(self,flags,data,size,dest):
         # libretro flush hints use NULL/0; no queued transport here.
         if not self.active or not data or not size:return
-        if size>65507 or dest not in (1-self.pid,0xFFFF):self.drop+=1;return
-        try:self.sock.sendto(C.string_at(data,size),self.peer);self.tx+=1
-        except (OSError,BlockingIOError):self.drop+=1
+        if size>65507 or (dest!=0xFFFF and dest not in self.peers):self.drop+=1;return
+        # Preserve actual sender IDs and support directed/broadcast libretro packets for every seat.
+        raw=C.string_at(data,size);targets=self.peers.values() if dest==0xFFFF else (self.peers[dest],)
+        for target in targets:
+            try:self.sock.sendto(raw,target);self.tx+=1
+            except (OSError,BlockingIOError):self.drop+=1
     def receive(self):
         if not self.active:return
-        for _ in range(128):
+        for _ in range(128 if len(self.peers)==1 else 256):
             try:data,addr=self.sock.recvfrom(65507)
             except BlockingIOError:break
             except OSError:self.drop+=1;break
-            if addr!=self.peer or not data:continue
-            buf=C.create_string_buffer(data);self.net.receive(buf,len(data),1-self.pid);self.rx+=1
+            sender=self.peer_ids.get(addr)
+            if sender is None or not data:continue
+            buf=C.create_string_buffer(data);self.net.receive(buf,len(data),sender);self.rx+=1
     def start_network(self):
         self.active=True;self.net.start(self.pid,self.send_cb,self.receive_cb)
-        if self.pid==0 and self.net.connected and not self.net.connected(1):raise RuntimeError('Core refused the second player')
+        if self.pid==0 and self.net.connected:
+            for peer in sorted(self.peers):
+                if not self.net.connected(peer):raise RuntimeError('Core refused player '+str(peer+1))
     def report(self,event,**kwargs):
         try:self.report_q.put_nowait(dict(player=self.pid+1,event=event,**kwargs))
         except queue.Full:pass
@@ -272,13 +284,16 @@ class Core:
     def close(self):
         if self.active:
             try:
-                if self.pid==0 and self.net.disconnected:self.net.disconnected(1)
+                if self.pid==0 and self.net.disconnected:
+                    for peer in sorted(self.peers):self.net.disconnected(peer)
                 if self.net.stop:self.net.stop()
             except Exception:pass
             self.active=False
         if self.loaded:self.save_battery();self.lib.retro_unload_game();self.loaded=False
         if getattr(self,'inited',False):self.lib.retro_deinit();self.inited=False
         self.sock.close()
+        if self.rom_mapping is not None:
+            self.game_data=None;self.rom_mapping.close();self.rom_mapping=None
 
 def worker(core,rom,pid,port,other,state,frames,reports,folder,barrier,stop,video_mode=None):
     obj=None
@@ -303,17 +318,19 @@ def frame_image(frame):
     return Image.frombytes('RGB',(w,h),raw,'raw','BGR;15',pitch,1)
 
 def encode_image(frame):
-    b=io.BytesIO();frame_image(frame).save(b,'JPEG',quality=64,subsampling=2);return b.getvalue()
+    b=io.BytesIO();frame_image(frame).save(b,'JPEG',quality=78,subsampling=2);return b.getvalue()
 
 class H264Encoder:
     """One low-latency, independent Annex B bitstream per DS screen pair."""
-    def __init__(self):
+    def __init__(self,players=2):
         import av
         self.av=av;self.index=0
         self.codec=av.CodecContext.create('libx264','w')
         c=self.codec;c.width=256;c.height=384;c.pix_fmt='yuv420p';c.time_base=Fraction(1,60)
-        c.framerate=Fraction(60,1);c.bit_rate=800000;c.gop_size=12;c.max_b_frames=0;c.thread_count=1
-        c.options={'preset':'ultrafast','tune':'zerolatency','profile':'baseline','level':'3.1','forced-idr':'1','x264-params':'repeat-headers=1:annexb=1:scenecut=0:open-gop=0:vbv-maxrate=1000:vbv-bufsize=100'}
+        c.framerate=Fraction(60,1);c.gop_size=24;c.max_b_frames=0;c.thread_count=1
+        maxrate=1600 if players>=4 else 2000;crf='19' if players>=4 else '18'
+        # Quality-driven rate control; retain fast one-thread encoding and no B-frame or lookahead delay.
+        c.options={'preset':'ultrafast','tune':'zerolatency','profile':'baseline','level':'3.1','forced-idr':'1','crf':crf,'x264-params':f'repeat-headers=1:annexb=1:scenecut=0:open-gop=0:vbv-maxrate={maxrate}:vbv-bufsize={maxrate//10}'}
         c.open()
     def encode(self,frame,force_keyframe=False):
         raw,w,h,pitch,pixel=frame
@@ -336,12 +353,12 @@ class H264Encoder:
 
 class Room:
     def __init__(self,states,frames,reports,stop,video_modes=None,idle_video=False):
-        self.states=states;self.frames=frames;self.reports=reports;self.stop=stop;self.keys=[secrets.token_urlsafe(24) for _ in states];self.images=[None,None];self.stats=[{},{}];self.versions=[0,0];self.cv=threading.Condition()
-        self.video_modes=video_modes;self.idle_video=idle_video;self.modes=[-1,-1] if idle_video else [0,0];self.stream_epoch=[0,0]
+        self.states=states;self.frames=frames;self.reports=reports;self.stop=stop;self.keys=[secrets.token_urlsafe(24) for _ in states];self.count=len(states);self.images=[None]*self.count;self.stats=[{} for _ in states];self.versions=[0]*self.count;self.cv=threading.Condition()
+        self.video_modes=video_modes;self.idle_video=idle_video;self.modes=[-1 if idle_video else 0]*self.count;self.stream_epoch=[0]*self.count
         if self.video_modes is not None:
             for value,mode in zip(self.video_modes,self.modes):value.value=mode
-        self.h264_packets=[deque(maxlen=12),deque(maxlen=12)];self.h264_seq=[0,0];self.force_key=[False,False]
-        for i in range(2):threading.Thread(target=self.encode_loop,args=(i,),daemon=True).start()
+        self.h264_packets=[deque(maxlen=12) for _ in states];self.h264_seq=[0]*self.count;self.force_key=[False]*self.count
+        for i in range(self.count):threading.Thread(target=self.encode_loop,args=(i,),daemon=True).start()
         threading.Thread(target=self.report_loop,daemon=True).start()
     def select_stream(self,i,mode,expected=None):
         # The epoch ensures an older socket cannot reset a newer connection.
@@ -374,7 +391,7 @@ class Room:
                 encoder=None;continue
             try:
                 if mode==1:
-                    if encoder is None or encoder_epoch!=epoch:encoder=H264Encoder();encoder_epoch=epoch
+                    if encoder is None or encoder_epoch!=epoch:encoder=H264Encoder(self.count);encoder_epoch=epoch
                     packets=encoder.encode(frame,force_keyframe=force)
                     with self.cv:
                         if self.stream_epoch[i]!=epoch or self.modes[i]!=1:continue
@@ -448,8 +465,8 @@ def local_ip():
     except OSError:return '127.0.0.1'
     finally:s.close()
 
-def free_ports():
-    sockets=[socket.socket(socket.AF_INET,socket.SOCK_DGRAM) for _ in range(2)]
+def free_ports(count=2):
+    sockets=[socket.socket(socket.AF_INET,socket.SOCK_DGRAM) for _ in range(count)]
     try:
         for s in sockets:s.bind(('127.0.0.1',0))
         return [s.getsockname()[1] for s in sockets]

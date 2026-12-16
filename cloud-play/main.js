@@ -22,7 +22,7 @@ let streamSocket=null,streamDecoder=null,streamReady=false,streamMode='connectin
 let pendingDisplay=null,displayRAF=0,streamTarget=60,pendingRate=0,rateSentAt=0,streamStarted=0,pingMs=null,videoAverage=null,slowSamples=0,goodSamples=0,retried60=false,lastKeyRequest=0,lastRateChange=0,lastVideoAck=null;
 function update(){
   $('host').disabled=!user||!cloudReady||!file||busy||!!role;$('join').disabled=!user||!cloudReady||busy||!!role;
-  $('game').disabled=busy||!!role;$('file').disabled=busy||!!role;$('joinCode').disabled=busy||!!role;
+  $('game').disabled=busy||!!role;$('file').disabled=busy||!!role;$('joinCode').disabled=busy||!!role;$('playerCount').disabled=busy||!!role;
 }
 function rec(k){return new Promise((resolve,reject)=>{if(!library)return reject(Error('Library unavailable'));const r=library.transaction('roms','readonly').objectStore('roms').get(k);r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);});}
 async function readLibrary(){
@@ -57,8 +57,10 @@ async function host(){
   role='host';busy=true;const t=++version;update();display();
   try{
     status('Starting cloud service…');
-    const result=await (await api('/api/rooms',json({size:file.size}),true)).json();
+    const players=Number($('playerCount').value);
+    const result=await (await api('/api/rooms',json({size:file.size,players}),true)).json();
     active(t);code=result.code;key=result.key;
+    const capacity=result.capacity||2;if(capacity!==players)throw Error('The cloud still has the old two-player server. Wait for its deployment.');
     const chunk=512*1024;
     for(let offset=0;offset<file.size;offset+=chunk){
       active(t);status('Uploading game to private cloud session: '+Math.round(offset*100/file.size)+'%');
@@ -66,9 +68,9 @@ async function host(){
       await api(endpoint('/upload/'+offset),{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:blob});
       active(t);
     }
-    status('Booting both DS consoles…');await api(endpoint('/start'),{method:'POST'});active(t);
+    status('Booting '+capacity+' DS consoles…');await api(endpoint('/start'),{method:'POST'});active(t);
     const link=new URL(location.href);link.hash='room='+code+'.'+result.invite;link.search='';$('roomLink').value=link.href;$('copy').disabled=false;
-    status('Private room ready. Copy the invite for Player 2.');
+    status('Private room ready. Share the same invite with up to '+(capacity-1)+' other players.');
     play(t);
   }catch(e){if(t===version)await end('Could not host: '+e.message);}
 }
@@ -162,7 +164,7 @@ function adaptiveRate(displayFps,emulatorFps,peerFps){
   videoAverage=videoAverage===null?displayFps:.35*displayFps+.65*videoAverage;
   if(streamTarget===60){
     slowSamples=(speed<53||videoAverage<39)?slowSamples+1:0;goodSamples=0;
-    if(slowSamples>=5&&Date.now()-lastRateChange>8000)targetRate(30);
+    if(slowSamples>=4&&Date.now()-lastRateChange>6000)targetRate(30);
   }else{
     slowSamples=0;goodSamples=(speed>=57&&videoAverage>=26&&(pingMs===null||pingMs<130))?goodSamples+1:0;
     if(goodSamples>=6&&Date.now()-lastRateChange>12000)targetRate(60);
@@ -261,14 +263,17 @@ async function frameLoop(t){
 }
 async function poll(t){
   if(t!==version||!key)return;
-  try{const d=await (await api(endpoint('/status'))).json();if(t!==version)return;const s=d.stats||{},p=d.peer||{};
-    if(d.stopped||s.event==='error'||p.event==='error'){end('Cloud emulator stopped: '+(s.message||p.message||'session ended'));return;}
+  try{const d=await (await api(endpoint('/status'))).json();if(t!==version)return;const s=d.stats||{},p=d.peer||{},capacity=d.capacity||2,connected=d.connected??(d.guest?2:1);
+    const players=Array.isArray(d.players)?d.players:[{player:d.player,stats:s},{player:d.player===1?2:1,stats:p}];
+    const bad=players.find(p=>p.stats?.event==='error');
+    if(d.stopped||bad){end('Cloud emulator stopped: '+(bad?.stats?.message||'session ended'));return;}
     const ready=s.event==='stats'||s.event==='linked';
-    status(ready?(d.guest?'Player '+d.player+' · Both players connected. Open local multiplayer in the game.':'Player 1 · Waiting for Player 2. Share the private invite.'):'Starting cloud emulator…');
+    status(ready?('Player '+d.player+' · '+connected+'/'+capacity+' connected. '+(connected===capacity?'All players ready. Open multiplayer in the game.':role==='host'?'Share the private invite.':'Waiting for other players.')):'Starting cloud emulator…');
     const elapsed=(Date.now()-streamSample)/1000,displayFps=elapsed>0?Math.round(streamFrames/elapsed):0;streamFrames=0;streamSample=Date.now();
     if(streamReady){streamControl({type:'ping',id:Math.round(performance.now())});if(lastVideoAck!==null)streamControl({type:'video_ack',seq:lastVideoAck});}
-    if(s.event==='stats'&&p.event==='stats')adaptiveRate(displayFps,s.fps,p.fps);
-    $('stats').textContent='Your console: '+(s.fps??'—')+' FPS · Other console: '+(p.fps??'—')+' FPS · Video: '+displayFps+' FPS ('+streamMode+(streamMode.startsWith('H.264')?', target '+streamTarget:'')+')'+(pingMs!==null?' · Ping: '+pingMs+' ms':'')+' · '+(controlReady?(controlLatency===null?'Controls connected':'Control RTT: '+controlLatency+' ms'):(streamReady?'Controls: video socket':'Controls: HTTP fallback'))+'\nDS packets sent / received: '+(s.sent??0)+' / '+(s.received??0)+(lastFrame&&Date.now()-lastFrame>1500?'\nVideo delayed — check internet connection.':'');
+    const emulatorRates=players.map(p=>Number(p.stats?.fps)).filter(Number.isFinite);
+    if(s.event==='stats'&&emulatorRates.length)adaptiveRate(displayFps,s.fps,Math.min(...emulatorRates));
+    $('stats').textContent='Your console: '+(s.fps??'—')+' FPS · Room slowest: '+(emulatorRates.length?Math.min(...emulatorRates):'—')+' FPS · Video: '+displayFps+' FPS ('+streamMode+(streamMode.startsWith('H.264')?', target '+streamTarget:'')+')'+(pingMs!==null?' · Ping: '+pingMs+' ms':'')+' · '+(controlReady?(controlLatency===null?'Controls connected':'Control RTT: '+controlLatency+' ms'):(streamReady?'Controls: video socket':'Controls: HTTP fallback'))+'\n'+players.map(p=>'P'+p.player+': '+(p.stats?.fps??'—')+' FPS').join(' · ')+' · DS packets sent / received: '+(s.sent??0)+' / '+(s.received??0)+(lastFrame&&Date.now()-lastFrame>1500?'\nVideo delayed — check internet connection.':'');
   }catch(e){if(t!==version)return;if(e.status===404||e.status===403){end('Room expired or cloud restarted.');return;}status('Cloud connection interrupted. Retrying…');}
   if(t===version)setTimeout(()=>poll(t),1000);
 }

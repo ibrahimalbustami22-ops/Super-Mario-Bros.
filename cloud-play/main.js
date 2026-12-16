@@ -10,9 +10,11 @@ const cloud=CLOUD_URL.trim().replace(/\/+$/,'');
 let cloudReady=false;
 try{const u=new URL(cloud);cloudReady=u.protocol==='https:'&&u.pathname==='/'&&!u.username&&!u.password&&!u.search&&!u.hash;}catch{}
 let authInstance,authPending;let user,library,games=[],file=null,role=null,key='',code='',busy=false,version=0,inputBusy=false,dirty=true,lastInput='',lastFrame=0;
-let selection=0;const canvas=$('screen'),ctx=canvas.getContext('2d',{alpha:false,desynchronized:true});ctx.imageSmoothingEnabled=false;
+let selection=0;const canvas=$('screen'),ctx=canvas.getContext('2d',{alpha:false});ctx.imageSmoothingEnabled=false;
 const backing=document.createElement('canvas');backing.width=256;backing.height=384;
 const backingCtx=backing.getContext('2d',{alpha:false});backingCtx.imageSmoothingEnabled=false;
+const wideBacking=document.createElement('canvas');wideBacking.width=512;wideBacking.height=192;
+const wideCtx=wideBacking.getContext('2d',{alpha:false});wideCtx.imageSmoothingEnabled=false;
 let wideLayout=false,immersive=false,nativeFullscreen=false,roomMode='cartridge',roomCapacity=2;
 let controllerPresent=false,autoImmersive=false,focusActive=true;
 let soundWanted=true,audioCtx=null,audioSocket=null,audioRetry=0,audioReady=false,audioNext=0,audioExpected=null,audioAttempts=0,audioUnavailable=false,audioFormat="s16le-stereo";const audioNodes=new Set();
@@ -255,14 +257,20 @@ window.visualViewport?.addEventListener('resize',refreshRotation);
 landscapeQuery.addEventListener?.('change',refreshRotation);
 window.screen?.orientation?.addEventListener?.('change',refreshRotation);
 if(typeof ResizeObserver==='function')new ResizeObserver(fitScreen).observe(holder);
-function paintDisplay(source=backing){
-  // Composite the two halves into ONE visible canvas in a single paint.
-  if(wideLayout){ctx.drawImage(source,0,0,256,192,0,0,256,192);ctx.drawImage(source,0,192,256,192,256,0,256,192);}
-  else ctx.drawImage(source,0,0,256,384);
+function paintDisplay(){
+  // Compose both halves from the same normalized snapshot, then present once.
+  // Some mobile video-frame drawing implementations mishandle source cropping.
+  if(wideLayout){
+    wideCtx.drawImage(backing,0,0,256,192,0,0,256,192);
+    wideCtx.drawImage(backing,0,192,256,192,256,0,256,192);
+    ctx.drawImage(wideBacking,0,0,512,192);
+  }else ctx.drawImage(backing,0,0,256,384);
 }
 function drawDSFrame(source){
-  // Submit the decoded frame directly; avoid a second GPU/canvas copy on every frame.
-  paintDisplay(source);
+  // A complete decoded frame is copied before cropping. No extra frame queue.
+  // Retain that same snapshot when rotating or switching layouts.
+  backingCtx.drawImage(source,0,0,256,384);
+  paintDisplay();
 }
 function updateSoundUI(){
   const unlocked=audioCtx?.state==='running';
@@ -439,10 +447,15 @@ function adaptiveRate(displayFps,emulatorFps,peerFps){
   const fresh=clock()-pressFrameAt<2500;
   const excess=fresh&&pressFrameMs!==null&&controlLatency!==null&&pressFrameMs-controlLatency>100;
   const queued=(serverFrameMs!==null&&serverFrameMs>48)||(decodeMs!==null&&decodeMs>45)||(liveBehind!==null&&liveBehind>75);
-  const bad=speed<53||videoAverage<(streamTarget===60?43:24)||queued||(minimumPing!==null&&pingMs>minimumPing+65);
+  const networkCongested=minimumPing!==null&&pingMs!==null&&pingMs>minimumPing+65;
+  const videoStarved=videoAverage<(streamTarget===60?34:22);
+  const congested=queued||networkCongested||excess||videoStarved;
+  // A 45–50 FPS stream with a responsive core is not a reason to destroy video quality.
+  // React to sustained queueing or starvation, rather than isolated missed frames.
+  const bad=speed<53||congested;
   if(bad){
     slowSamples++;goodSamples=0;
-    if(slowSamples>=2&&qualitySupported&&desiredQuality!=='low'&&Date.now()-qualityChangedAt>2500){
+    if(congested&&slowSamples>=2&&qualitySupported&&desiredQuality!=='low'&&Date.now()-qualityChangedAt>2500){
       targetQuality('low');slowSamples=0;return;
     }
     // Preserve 60 FPS through brief congestion; reduce capture rate only as a second step.
@@ -451,8 +464,8 @@ function adaptiveRate(displayFps,emulatorFps,peerFps){
     }
   }else{
     slowSamples=0;
-    goodSamples=(speed>=57&&videoAverage>=(streamTarget===60?49:26)&&!excess&&(minimumPing===null||pingMs<minimumPing+40))?goodSamples+1:0;
-    if(goodSamples>=18&&Date.now()-lastRateChange>20000&&Date.now()-qualityChangedAt>20000){
+    goodSamples=(speed>=57&&videoAverage>=(streamTarget===60?42:25)&&!excess&&(minimumPing===null||pingMs<minimumPing+40))?goodSamples+1:0;
+    if(goodSamples>=10&&Date.now()-lastRateChange>12000&&Date.now()-qualityChangedAt>12000){
       if(streamTarget!==60)targetRate(60);
       else if(qualitySupported&&desiredQuality==='low')targetQuality('balanced');
       goodSamples=0;
@@ -812,10 +825,11 @@ function updateController(present){
   if(present){autoImmersive=!immersive;if(autoImmersive)enterFullscreen(false);else applyLayout();}
   else{pad=0;changed(true);highlightButtons();if(autoImmersive)exitFullscreen();else applyLayout();}
 }
-const xboxMap={0:0,1:8,2:1,3:9,4:10,5:11,6:10,7:11,8:2,9:3,12:4,13:5,14:6,15:7};
+const xboxMap={0:8,1:0,2:1,3:9,4:10,5:11,6:10,7:11,8:2,9:3,12:4,13:5,14:6,15:7};
+const xboxEntries=Object.entries(xboxMap);
 function gamepadMask(g,previous=0){
   let m=0;
-  for(const [b,bit] of Object.entries(xboxMap)){
+  for(const [b,bit] of xboxEntries){
     const p=g.buttons[b];if(!p)continue;
     // Analog LT/RT: hysteresis prevents flickering when held near threshold.
     if(p.pressed||((+b===6||+b===7)&&p.value>((previous&(1<<bit)) ? .14 : .24)))m|=1<<bit;
@@ -827,17 +841,20 @@ function gamepadMask(g,previous=0){
 function gamepad(){
   if(!role||busy||$('play').hidden)return;
   let m=0,g=null;
-  try{g=[...(navigator.getGamepads?.()||[])].find(p=>p?.connected&&p.mapping==='standard')||null;}catch{}
+  try{const pads=navigator.getGamepads?.();if(pads)for(let i=0;i<pads.length;i++){const p=pads[i];if(p?.connected&&p.mapping==='standard'){g=p;break;}}}catch{}
   const active=gameActive(),automatic=$('controllerMode').value==='auto';
   updateController(!!g&&active&&automatic);
   if(g&&active&&focusActive){
-    // Xbox A/B/X/Y map to DS B/A/Y/X. Triggers and bumpers both map to L/R.
+    // Xbox A/B/X/Y map to DS A/B/Y/X. Triggers and bumpers both map to L/R.
     m=gamepadMask(g,pad);
   }
   if(m!==pad){pad=m;changed(true);highlightButtons();}
 }
 // Poll independently of canvas rendering; a slow video paint must not postpone controller sampling.
-setInterval(gamepad,8);
+// The controller is sampled independently every 4 ms when active. Do not spend
+// that CPU time while there is no gamepad (or no room).
+function pollGamepad(){gamepad();setTimeout(pollGamepad,controllerPresent?4:8);}
+pollGamepad();
 window.addEventListener('gamepadconnected',gamepad);window.addEventListener('gamepaddisconnected',gamepad);
 // Send edges immediately, refresh held input to satisfy the server watchdog,
 // but avoid flooding the low-latency channel with repeated neutral snapshots.

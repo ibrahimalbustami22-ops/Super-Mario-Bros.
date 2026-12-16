@@ -412,13 +412,14 @@ def encode_image(frame):
 
 class H264Encoder:
     """One low-latency, independent Annex B bitstream per DS screen pair."""
-    def __init__(self,players=2):
+    def __init__(self,players=2,profile='high'):
         import av
         self.av=av;self.index=0
         self.codec=av.CodecContext.create('libx264','w')
         c=self.codec;c.width=256;c.height=384;c.pix_fmt='yuv420p';c.time_base=Fraction(1,60)
         c.framerate=Fraction(60,1);c.gop_size=15;c.max_b_frames=0;c.thread_count=1
-        maxrate=1300 if players>=4 else 1700;crf='21' if players>=4 else '19'
+        profiles={'high':(1700,1300,'19','21'),'balanced':(1250,1050,'20','22'),'low':(850,700,'23','24')}
+        a,b,c1,c2=profiles.get(profile,profiles['high']);maxrate=b if players>=4 else a;crf=c2 if players>=4 else c1
         # Quality-driven rate control; retain fast one-thread encoding and no B-frame or lookahead delay.
         c.options={'preset':'ultrafast','tune':'zerolatency','profile':'baseline','level':'3.1','forced-idr':'1','crf':crf,'x264-params':f'repeat-headers=1:annexb=1:scenecut=0:open-gop=0:vbv-maxrate={maxrate}:vbv-bufsize={maxrate//10}'}
         c.open()
@@ -447,16 +448,16 @@ class Room:
         self.video_modes=video_modes;self.idle_video=idle_video;self.modes=[-1 if idle_video else 0]*self.count;self.stream_epoch=[0]*self.count
         if self.video_modes is not None:
             for value,mode in zip(self.video_modes,self.modes):value.value=mode
-        self.jpeg_timing=[(0,0,0) for _ in states];self.h264_packets=[deque(maxlen=8) for _ in states];self.h264_seq=[0]*self.count;self.force_key=[False]*self.count
+        self.profiles=['high']*self.count;self.jpeg_timing=[(0,0,0) for _ in states];self.h264_packets=[deque(maxlen=8) for _ in states];self.h264_seq=[0]*self.count;self.force_key=[False]*self.count
         for i in range(self.count):threading.Thread(target=self.encode_loop,args=(i,),daemon=True).start()
         threading.Thread(target=self.report_loop,daemon=True).start()
-    def select_stream(self,i,mode,expected=None):
+    def select_stream(self,i,mode,expected=None,profile='high'):
         # The epoch ensures an older socket cannot reset a newer connection.
         with self.cv:
             if expected is not None and self.stream_epoch[i]!=expected:return None
             self.stream_epoch[i]+=1;mode=-1 if mode<0 and self.idle_video else int(bool(mode>0 and self.video_modes is not None));self.modes[i]=mode
             if self.video_modes is not None:self.video_modes[i].value=mode
-            self.h264_packets[i].clear();self.force_key[i]=mode==1;self.images[i]=None;self.jpeg_timing[i]=(0,0,0);self.cv.notify_all()
+            self.profiles[i]=profile if profile in ('high','balanced','low') else 'high';self.h264_packets[i].clear();self.force_key[i]=mode==1;self.images[i]=None;self.jpeg_timing[i]=(0,0,0);self.cv.notify_all()
             return self.stream_epoch[i]
     def ensure_jpeg(self,i):
         with self.cv:
@@ -466,11 +467,17 @@ class Room:
             if self.stream_epoch[i]!=epoch or self.modes[i]!=1:return None
             self.video_modes[i].value=1 if fps==60 else 2
             return fps
+    def capture_profile(self,i,profile,epoch):
+        with self.cv:
+            if self.stream_epoch[i]!=epoch or self.modes[i]!=1 or profile not in ('high','balanced','low'):return None
+            if self.profiles[i]!=profile:
+                self.profiles[i]=profile;self.h264_packets[i].clear();self.force_key[i]=True;self.cv.notify_all()
+            return profile
     def request_keyframe(self,i,epoch):
         with self.cv:
             if self.stream_epoch[i]==epoch and self.modes[i]==1:self.force_key[i]=True
     def encode_loop(self,i):
-        encoder=None;encoder_epoch=-1
+        encoder=None;encoder_epoch=-1;encoder_profile=None
         while not self.stop.is_set():
             try:
                 mailbox=self.frames[i]
@@ -479,15 +486,16 @@ class Room:
             except queue.Empty:continue
             except (ValueError,OSError,EOFError):return
             with self.cv:
-                mode,epoch=self.modes[i],self.stream_epoch[i];force=self.force_key[i];self.force_key[i]=False
+                mode,epoch=self.modes[i],self.stream_epoch[i];profile=self.profiles[i];force=self.force_key[i];self.force_key[i]=False
             if mode<0:
                 encoder=None;continue
             try:
                 if mode==1:
-                    if encoder is None or encoder_epoch!=epoch:encoder=H264Encoder(self.count);encoder_epoch=epoch
+                    if encoder is None or encoder_epoch!=epoch or encoder_profile!=profile:
+                        encoder=H264Encoder(self.count,profile);encoder_epoch=epoch;encoder_profile=profile;force=True
                     packets=encoder.encode(frame,force_keyframe=force)
                     with self.cv:
-                        if self.stream_epoch[i]!=epoch or self.modes[i]!=1:continue
+                        if self.stream_epoch[i]!=epoch or self.modes[i]!=1 or self.profiles[i]!=profile:continue
                         for key,data in packets:
                             self.h264_seq[i]+=1;self.h264_packets[i].append((self.h264_seq[i],key,data,timing[2]/1000,timing))
                         self.cv.notify_all()

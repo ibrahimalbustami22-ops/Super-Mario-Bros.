@@ -196,7 +196,7 @@ async def privacy(req,call_next):
 
 @app.get("/")
 def health():
-    return {"service":"DS Library cloud multiplayer","coreReady":CORE.is_file(),"maxPlayers":min(4,MAX_CONSOLES),"wfcReady":wfc_ready(),"wfcProvider":"Kaeru WFC","build":"latency-v4","audio":True,"inputProtocol":4,"frameTiming":1}
+    return {"service":"DS Library cloud multiplayer","coreReady":CORE.is_file(),"maxPlayers":min(4,MAX_CONSOLES),"wfcReady":wfc_ready(),"wfcProvider":"Kaeru WFC","build":"stable-v5","audio":True,"inputProtocol":4,"frameTiming":2}
 
 async def bounded_body(req,limit):
     raw=bytearray()
@@ -389,10 +389,10 @@ async def controls(ws:WebSocket,code:str):
         try:await ws.close()
         except (RuntimeError,WebSocketDisconnect):pass
 
-def video_timing_header(timing):
+def video_timing_header(timing,version=1):
     """Optional protocol: press sequence, server press-to-capture, capture-to-send (ms)."""
     seq,press_at,captured_at=timing
-    return struct.pack(">dHH",float(seq),min(65535,max(0,captured_at-press_at)) if press_at else 0,min(65535,max(0,int(time.monotonic()*1000)-captured_at)))
+    return struct.pack(">dHH",float(seq),min(65535,max(0,captured_at-press_at)) if press_at else 0,min(65535,max(0,int(time.monotonic()*1000)-captured_at)))+(struct.pack(">d",float(captured_at)) if version==2 else b"")
 
 @app.websocket("/api/rooms/{code}/stream")
 async def stream(ws:WebSocket,code:str):
@@ -411,13 +411,15 @@ async def stream(ws:WebSocket,code:str):
         stream_room=sess.room;stream_i=i
         requested=data.get("codec")
         want_h264=requested=="h264" and stream_room.video_modes is not None
-        epoch=stream_room.select_stream(i,int(want_h264))
+        profile=data.get("quality")
+        if profile not in ("high","balanced","low"):profile="high"
+        epoch=stream_room.select_stream(i,int(want_h264),profile=profile)
         flow=want_h264 and data.get("flow")==1
         jpeg_flow=data.get("fresh")==1
-        timing_enabled=data.get("timing")==1
+        timing_enabled=(2 if data.get("live")==1 else 1) if data.get("timing")==1 else 0
         in_flight=deque();credit=4;rtt_samples=deque(maxlen=120)
         if requested is None:await ws.send_json({"ready":True})
-        else:await ws.send_json({"ready":True,"codec":"h264" if want_h264 else "jpeg",**({"flow":1} if flow else {}),**({"jpegFlow":1} if not want_h264 and jpeg_flow else {}),**({"timing":1} if timing_enabled else {})})
+        else:await ws.send_json({"ready":True,"codec":"h264" if want_h264 else "jpeg",**({"flow":1} if flow else {}),**({"jpegFlow":1} if not want_h264 and jpeg_flow else {}),**({"timing":timing_enabled} if timing_enabled else {}),**({"quality":profile} if want_h264 and data.get("live")==1 else {})})
         send_lock=asyncio.Lock()
         async def send_json_safe(msg):
             async with send_lock:await asyncio.wait_for(ws.send_json(msg),timeout=2)
@@ -436,7 +438,10 @@ async def stream(ws:WebSocket,code:str):
                     else:version,img,jpeg_timing=stream_room.versions[i],stream_room.images[i],stream_room.jpeg_timing[i]
                 if fast and mode!=1:
                     fast=False;in_flight.clear();rtt_samples.clear();credit=3
-                    await send_json_safe({"codec":"jpeg",**({"jpegFlow":1} if jpeg_flow else {}),**({"timing":1} if timing_enabled else {})})
+                    await send_json_safe({"codec":"jpeg",**({"jpegFlow":1} if jpeg_flow else {}),**({"timing":timing_enabled} if timing_enabled else {})})
+                if (flow or jpeg_flow) and in_flight and time.monotonic()-in_flight[0][1]>max(1.8,4*min(rtt_samples) if rtt_samples else 1.8):
+                    # TCP cannot withdraw data already queued. End only this video socket so a new one starts live.
+                    return
                 if mode==1:
                     if flow and (len(in_flight)>=credit or (in_flight and rtt_samples and time.monotonic()-in_flight[0][1]>min(rtt_samples)+.065)):
                         await asyncio.sleep(.003);continue
@@ -454,7 +459,7 @@ async def stream(ws:WebSocket,code:str):
                             if flow and time.monotonic()-captured_at>.12 and len(packets)>1:
                                 waiting=True;last_seq=seq;break
                             if flow:in_flight.append((seq,time.monotonic()))
-                            payload=bytes([int(key)])+(seq.to_bytes(4,"big") if flow else b"")+(video_timing_header(timing) if timing_enabled else b"")+packet
+                            payload=bytes([int(key)])+(seq.to_bytes(4,"big") if flow else b"")+(video_timing_header(timing,timing_enabled) if timing_enabled else b"")+packet
                             await send_bytes_safe(payload)
                             last_seq=seq
                 elif img and version!=last:
@@ -462,13 +467,13 @@ async def stream(ws:WebSocket,code:str):
                         if len(in_flight)>=credit or (in_flight and rtt_samples and time.monotonic()-in_flight[0][1]>min(rtt_samples)+.065):
                             await asyncio.sleep(.004);continue
                         in_flight.append((version,time.monotonic()))
-                        await send_bytes_safe(version.to_bytes(4,"big")+(video_timing_header(jpeg_timing) if timing_enabled else b"")+img)
-                    else:await send_bytes_safe((video_timing_header(jpeg_timing) if timing_enabled else b"")+img)
+                        await send_bytes_safe(version.to_bytes(4,"big")+(video_timing_header(jpeg_timing,timing_enabled) if timing_enabled else b"")+img)
+                    else:await send_bytes_safe((video_timing_header(jpeg_timing,timing_enabled) if timing_enabled else b"")+img)
                     last=version
                 await asyncio.sleep(.003 if mode==1 else .007)
         async def receive_inputs():
             nonlocal credit
-            last_ping=0.;last_rate=0.;last_request=0.;window_start=time.monotonic();messages=0
+            last_ping=0.;last_rate=0.;last_request=0.;last_quality=0.;window_start=time.monotonic();messages=0
             while True:
                 raw=await ws.receive_text()
                 if len(raw)>512:raise ValueError("Input message too large")
@@ -498,6 +503,11 @@ async def stream(ws:WebSocket,code:str):
                         last_ping=now;await send_json_safe({'pong':ident})
                 elif kind=='keyframe':
                     if now-last_request>=.2:last_request=now;stream_room.request_keyframe(i,epoch)
+                elif kind=='quality':
+                    q=data.get('quality')
+                    if q in ('high','balanced','low') and now-last_quality>=1.0:
+                        last_quality=now;selected=stream_room.capture_profile(i,q,epoch)
+                        if selected:await send_json_safe({'quality':selected})
                 elif kind=='rate':
                     fps=data.get('fps')
                     if type(fps) is int and fps in (30,60) and now-last_rate>=.5:

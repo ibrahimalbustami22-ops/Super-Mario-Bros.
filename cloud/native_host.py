@@ -138,8 +138,6 @@ class Core:
         self.rom=None if self.firmware_guest else Path(rom);self.rom_path=os.fsencode(self.rom) if self.rom else None;self.lib.retro_init();self.inited=True
         sysinfo=System();self.lib.retro_get_system_info(C.byref(sysinfo));self.info=sysinfo
         if not wfc and (not self.net or not self.net.start or not self.net.receive): raise RuntimeError('This native core does not expose libretro netpacket support. Use a newer melonDS DS build.')
-        if wfc and (self.options.get(b'melonds_network_mode')!=b'indirect' or self.options.get(b'melonds_firmware_wfc_dns')!=b'178.62.43.212'):
-            raise RuntimeError('The installed melonDS DS core does not expose the required indirect WFC and Kaeru DNS options.')
         self.game_data=None;self.rom_mapping=None
         self.game=None
         if not self.firmware_guest:
@@ -153,6 +151,11 @@ class Core:
         if not self.lib.retro_load_game(C.byref(self.game) if self.game is not None else None):
             raise RuntimeError('Could not boot the DS menu. Use valid bootable DS BIOS and firmware dumps.' if self.firmware_guest else 'Native core could not load this game. Check core version and ROM.')
         self.loaded=True
+        # melonDS DS registers core options during retro_load_game, not necessarily retro_init.
+        # Check the actual registered choices before running a frame; keep the WFC egress guard.
+        if wfc and (self.options.get(b'melonds_network_mode')!=b'indirect' or self.options.get(b'melonds_firmware_wfc_dns')!=b'178.62.43.212'):
+            mode=self.options.get(b'melonds_network_mode');dns=self.options.get(b'melonds_firmware_wfc_dns')
+            raise RuntimeError(f'The loaded melonDS DS core is missing required WFC settings (network={mode!r}, DNS={dns!r}).')
         av=AV();self.lib.retro_get_system_av_info(C.byref(av));self.fps=av.timing.fps if 20<=av.timing.fps<=120 else 59.8261
         self.savefile=self.dir/'battery.srm';self.load_battery()
         self.report('ready',core=(sysinfo.library_name or b'').decode(errors='replace'),version=(sysinfo.library_version or b'').decode(errors='replace'),fps=self.fps)

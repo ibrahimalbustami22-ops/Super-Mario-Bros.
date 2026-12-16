@@ -11,11 +11,12 @@ let cloudReady=false;
 try{const u=new URL(cloud);cloudReady=u.protocol==='https:'&&u.pathname==='/'&&!u.username&&!u.password&&!u.search&&!u.hash;}catch{}
 let authInstance,authPending;let user,library,games=[],file=null,role=null,key='',code='',busy=false,version=0,inputBusy=false,dirty=true,lastInput='',lastFrame=0;
 let selection=0;const canvas=$('screen'),ctx=canvas.getContext('2d',{alpha:false});ctx.imageSmoothingEnabled=false;
+const backing=document.createElement('canvas');backing.width=256;backing.height=384;
+const backingCtx=backing.getContext('2d',{alpha:false});backingCtx.imageSmoothingEnabled=false;
 let wideLayout=false,immersive=false,nativeFullscreen=false,roomMode='cartridge',roomCapacity=2;
+let controllerPresent=false,autoImmersive=false,focusActive=true;
 const SYSTEM_FILES=[['bios7','bios7.bin',[16384]],['bios9','bios9.bin',[4096]],['firmware','firmware.bin',[262144,524288]]];
-const topScreen=$('topScreen'),bottomScreen=$('bottomScreen'),topCtx=topScreen.getContext('2d',{alpha:false}),bottomCtx=bottomScreen.getContext('2d',{alpha:false});
-topCtx.imageSmoothingEnabled=bottomCtx.imageSmoothingEnabled=false;
-let lastInputAt=0;const contacts=new Map(),keysDown=new Set();
+let lastInputAt=0,inputRetry=0,inputRAF=0,urgentDirty=false,lastHttpEdge=0,lastControlProbe=0;const contacts=new Map(),keysDown=new Set();
 let controlSocket=null,controlReady=false,controlLatency=null,inputSequence=0;
 const inputTimes=new Map();
 let keyboard=0,pad=0,pointers=new Map(),touchId=null,x=0,y=0,touch=false;
@@ -77,7 +78,7 @@ function display(){
   $('play').hidden=true;$('stats').textContent='Starting cloud emulator…';resetControls();applyLayout();
 }
 function play(t){
-  active(t);busy=false;inputSequence=0;inputBusy=false;lastInputAt=0;$('play').hidden=false;$('playInvite').hidden=role!=='host'||roomCapacity<2;if(roomCapacity===1)$('room').hidden=true;update();applyLayout();lastFrame=0;streamFrames=0;streamSample=Date.now();openControls(t);openStream(t);poll(t);
+  active(t);busy=false;inputSequence=0;inputBusy=false;lastInputAt=0;$('play').hidden=false;$('playInvite').hidden=role!=='host'||roomCapacity<2;if(roomCapacity===1)$('room').hidden=true;update();applyLayout();backingCtx.fillStyle='#000';backingCtx.fillRect(0,0,256,384);paintDisplay();lastFrame=0;streamFrames=0;streamSample=Date.now();openControls(t);openStream(t);poll(t);
 }
 async function host(){
   if(busy||role)return;
@@ -138,7 +139,7 @@ async function join(){
 }
 async function end(message='Left room.'){
   const oldKey=key,oldCode=code;
-  version++;closeControls();closeStream();role=null;key='';code='';busy=false;inputBusy=false;
+  resetControls();changed(true);version++;closeControls();closeStream();role=null;key='';code='';busy=false;inputBusy=false;controllerPresent=false;autoImmersive=false;document.body.classList.remove('controller-playing');
   exitFullscreen();resetControls();$('play').hidden=true;applyLayout();roomMode='cartridge';roomCapacity=2;$('room').hidden=true;$('setup').hidden=false;status(message);update();
   if(oldKey&&oldCode){try{await fetch(cloud+'/api/rooms/'+oldCode,{method:'DELETE',headers:{Authorization:'Bearer '+oldKey},cache:'no-store',referrerPolicy:'no-referrer'});}catch{}}
 }
@@ -146,9 +147,9 @@ $('host').onclick=host;$('join').onclick=join;$('leave').onclick=()=>end();$('pl
 $('copy').onclick=async()=>{try{await navigator.clipboard.writeText($('roomLink').value);status('Invite copied.');}catch{$('roomLink').select();status('Copy the selected invite.');}};
 $('playInvite').onclick=()=>$('copy').click();
 const landscapeQuery=matchMedia('(orientation: landscape)');
-const touchQuery=matchMedia('(pointer: coarse)');
-try{const pref=localStorage.getItem('ds-cloud-layout');if(['auto','portrait','landscape'].includes(pref))$('layoutMode').value=pref;}catch{}
-const playEl=$('play');
+try{const pref=localStorage.getItem('ds-cloud-layout');if(['auto','portrait','landscape'].includes(pref))$('layoutMode').value=pref;
+  if(localStorage.getItem('ds-cloud-controller')==='touch')$('controllerMode').value='touch';}catch{}
+const playEl=$('play'),holder=$('screenHolder');
 const getFullscreen=()=>document.fullscreenElement||document.webkitFullscreenElement||null;
 function updateFullscreen(){
   document.body.classList.toggle('fullscreen-playing',immersive&&!playEl.hidden);
@@ -156,65 +157,73 @@ function updateFullscreen(){
   $('fullscreenToggle').setAttribute('aria-pressed',String(immersive));
   applyLayout();
 }
-function enterFullscreen(){
+function enterFullscreen(native=true){
   if(playEl.hidden||immersive)return;
-  immersive=true;resetControls();changed(true);updateFullscreen();
-  // Native fullscreen when supported; iPhone Safari can use the full-viewport CSS fallback.
+  immersive=true;updateFullscreen();
+  // Automatic controller entry must work even without a native fullscreen user gesture.
+  if(!native)return;
   const request=playEl.requestFullscreen||playEl.webkitRequestFullscreen;
   if(request){try{Promise.resolve(request.call(playEl)).catch(()=>{});}catch{}}
 }
 function exitFullscreen(){
-  const wasImmersive=immersive;
-  immersive=false;nativeFullscreen=false;
+  immersive=false;nativeFullscreen=false;autoImmersive=false;
   if(getFullscreen()===playEl){const exit=document.exitFullscreen||document.webkitExitFullscreen;if(exit){try{Promise.resolve(exit.call(document)).catch(()=>{});}catch{}}}
-  if(wasImmersive){resetControls();changed(true);}
   updateFullscreen();
 }
 function fullscreenChanged(){
   const actual=getFullscreen()===playEl;
   if(actual&&playEl.hidden){exitFullscreen();return;}
   if(actual){nativeFullscreen=true;immersive=true;updateFullscreen();}
-  else if(nativeFullscreen){nativeFullscreen=false;immersive=false;resetControls();changed(true);updateFullscreen();}
+  else if(nativeFullscreen){nativeFullscreen=false;immersive=false;autoImmersive=false;updateFullscreen();}
 }
 $('fullscreenToggle').onclick=()=>immersive?exitFullscreen():enterFullscreen();
+$('exitImmersive').onclick=exitFullscreen;
 document.addEventListener('fullscreenchange',fullscreenChanged);
 document.addEventListener('webkitfullscreenchange',fullscreenChanged);
 window.addEventListener('keydown',e=>{if(e.key==='Escape'&&immersive&&!getFullscreen()){e.preventDefault();exitFullscreen();}});
 function fitScreen(){
-  const holder=$('screenHolder');
-  if(wideLayout){
-    const scale=Math.min((holder.clientWidth-4)/512,holder.clientHeight/192);
-    if(scale>0)for(const c of [topScreen,bottomScreen]){c.style.width=Math.floor(256*scale)+'px';c.style.height=Math.floor(192*scale)+'px';}
-    canvas.style.width=canvas.style.height='';
-  }else if(immersive){
-    const scale=Math.min(holder.clientWidth/256,holder.clientHeight/384);
-    if(scale>0){canvas.style.width=Math.floor(256*scale)+'px';canvas.style.height=Math.floor(384*scale)+'px';}
-  }else{canvas.style.width=canvas.style.height='';}
+  if(playEl.hidden)return;
+  const fixed=wideLayout||immersive;
+  if(!fixed){canvas.style.width=canvas.style.height='';return;}
+  const w=wideLayout?512:256,h=wideLayout?192:384;
+  const scale=Math.min(holder.clientWidth/w,holder.clientHeight/h);
+  if(scale>0){const width=Math.floor(w*scale)+'px',height=Math.floor(h*scale)+'px';
+    if(canvas.style.width!==width)canvas.style.width=width;if(canvas.style.height!==height)canvas.style.height=height;}
 }
+let layoutRAF=0;
 function applyLayout(){
   const mode=$('layoutMode').value;
-  const wide=!playEl.hidden&&(mode==='landscape'||(mode==='auto'&&landscapeQuery.matches&&(immersive||touchQuery.matches||window.innerHeight<650)));
+  const wide=!playEl.hidden&&(mode==='landscape'||(mode==='auto'&&landscapeQuery.matches));
   document.body.classList.toggle('landscape-playing',wide);
+  document.body.classList.toggle('controller-playing',controllerPresent&&!playEl.hidden);
   if(wide!==wideLayout){
-    resetControls();changed(true);wideLayout=wide;canvas.hidden=wide;$('landscapeScreens').hidden=!wide;
-    if(wide)splitScreens();
+    // A rotated finger must not remain held. Preserve keyboard and controller input.
+    releaseTouches();wideLayout=wide;canvas.width=wide?512:256;canvas.height=wide?192:384;
+    ctx.imageSmoothingEnabled=false;paintDisplay();
   }
-  fitScreen();requestAnimationFrame(fitScreen);
+  // Most phones benefit from putting the two pads at opposite ends of a short bottom dock
+  // when it gives the screens more space. Wider displays retain the outer-edge side pads.
+  const vw=window.visualViewport?.width||window.innerWidth,vh=window.visualViewport?.height||window.innerHeight;
+  const keySize=Math.max(27,Math.min(vw*.058,vh*.13,50));
+  const sideWidth=Math.max(0,vw-2*(3*keySize+6)-24);
+  const sideScale=Math.min(sideWidth/512,vh/192);
+  const dockScale=Math.min((vw-12)/512,Math.max(0,vh-(3*keySize+14)-(immersive?0:80))/192);
+  document.body.classList.toggle('bottom-dock',wide&&!controllerPresent&&dockScale>sideScale*1.13);
+  fitScreen();if(!layoutRAF)layoutRAF=requestAnimationFrame(()=>{layoutRAF=0;fitScreen();});
 }
 $('layoutMode').onchange=()=>{try{localStorage.setItem('ds-cloud-layout',$('layoutMode').value);}catch{}applyLayout();};
+$('controllerMode').onchange=()=>{try{localStorage.setItem('ds-cloud-controller',$('controllerMode').value);}catch{}if($('controllerMode').value==='touch')updateController(false);};
 window.addEventListener('resize',applyLayout);
 window.visualViewport?.addEventListener('resize',applyLayout);
 landscapeQuery.addEventListener?.('change',applyLayout);
-if(typeof ResizeObserver==='function')new ResizeObserver(fitScreen).observe($('screenHolder'));
-function splitScreens(){
-  // Copy from a regular 2D canvas, not directly from a VideoFrame twice (WebKit cropping can misbehave).
-  topCtx.drawImage(canvas,0,0,256,192,0,0,256,192);
-  bottomCtx.drawImage(canvas,0,192,256,192,0,0,256,192);
+if(typeof ResizeObserver==='function')new ResizeObserver(fitScreen).observe(holder);
+function paintDisplay(){
+  // Composite the two halves into ONE visible canvas in a single paint.
+  if(wideLayout){ctx.drawImage(backing,0,0,256,192,0,0,256,192);ctx.drawImage(backing,0,192,256,192,256,0,256,192);}
+  else ctx.drawImage(backing,0,0,256,384);
 }
 function drawDSFrame(source){
-  // Decode/draw once into the canonical 256x384 screen; portrait and landscape read the same pixels.
-  ctx.drawImage(source,0,0,256,384);
-  if(wideLayout)splitScreens();
+  backingCtx.drawImage(source,0,0,256,384);paintDisplay();
 }
 function clearDisplay(){if(displayRAF)cancelAnimationFrame(displayRAF);displayRAF=0;if(pendingDisplay){try{pendingDisplay.close();}catch{}pendingDisplay=null;}}
 function closeStream(){
@@ -226,13 +235,13 @@ async function renderFrame(blob,t,expected=null){
   if(t!==version)return;
   if(typeof createImageBitmap==='function'){
     try{const bmp=await createImageBitmap(blob);
-      try{if(t===version&&(!expected||streamSocket===expected)){drawDSFrame(bmp);lastFrame=Date.now();streamFrames++;}}finally{bmp.close();}
+      try{if(t===version&&(expected?streamSocket===expected:streamMode==='HTTP fallback'&&!streamReady)){drawDSFrame(bmp);lastFrame=Date.now();streamFrames++;}}finally{bmp.close();}
       return;
     }catch{}
   }
   {
     const url=URL.createObjectURL(blob);
-    try{const img=new Image();img.src=url;await img.decode();if(t===version&&(!expected||streamSocket===expected)){drawDSFrame(img);lastFrame=Date.now();streamFrames++;}}finally{URL.revokeObjectURL(url);}
+    try{const img=new Image();img.src=url;await img.decode();if(t===version&&(expected?streamSocket===expected:streamMode==='HTTP fallback'&&!streamReady)){drawDSFrame(img);lastFrame=Date.now();streamFrames++;}}finally{URL.revokeObjectURL(url);}
   }
 }
 function streamControl(message){
@@ -262,7 +271,7 @@ function adaptiveRate(displayFps,emulatorFps,peerFps){
 $('videoSpeed').onchange=()=>{slowSamples=goodSamples=0;videoAverage=null;retried60=false;const v=$('videoSpeed').value;if(v!=='auto')targetRate(Number(v));else targetRate(60);};
 async function openStream(t,preferH264=true,attempt=0){
   streamMode='connecting';streamReady=false;streamTarget=60;pendingRate=0;streamStarted=Date.now();pingMs=null;videoAverage=null;slowSamples=goodSamples=0;retried60=false;lastRateChange=Date.now();
-  let ws,decodeBusy=false,timer=null,fellBack=false,config=null,codecMode='jpeg',waitingKey=true,lastTimestamp=0,firstDecoded=false,flow=false,lastWireSeq=-1;
+  let ws,decodeBusy=false,latestJPEG=null,timer=null,fellBack=false,config=null,codecMode='jpeg',waitingKey=true,lastTimestamp=0,firstDecoded=false,flow=false,lastWireSeq=-1;
   if(preferH264&&typeof VideoDecoder==='function'&&typeof EncodedVideoChunk==='function'){
     const candidate={codec:'avc1.42C01F',codedWidth:256,codedHeight:384,optimizeForLatency:true,hardwareAcceleration:'prefer-hardware'};
     try{if((await VideoDecoder.isConfigSupported(candidate)).supported)config=candidate;}catch{}
@@ -336,8 +345,12 @@ async function openStream(t,preferH264=true,attempt=0){
           decoder.decode(new EncodedVideoChunk({type:keyframe?'key':'delta',timestamp:lastTimestamp,duration:16667,data:packet.subarray(header)}));
         }catch{jpegFallback();}
       }else{
+        latestJPEG=event.data;
         if(decodeBusy)return;decodeBusy=true;
-        try{await renderFrame(new Blob([event.data],{type:'image/jpeg'}),t,ws);}catch{}finally{decodeBusy=false;}
+        try{while(latestJPEG&&t===version&&streamSocket===ws){
+          const bytes=latestJPEG;latestJPEG=null;
+          try{await renderFrame(new Blob([bytes],{type:'image/jpeg'}),t,ws);}catch{}
+        }}finally{decodeBusy=false;latestJPEG=null;}
       }
     };
     ws.onerror=fallback;ws.onclose=fallback;
@@ -368,8 +381,9 @@ async function poll(t){
   }catch(e){if(t!==version)return;if(e.status===404||e.status===403){end('Room expired or cloud restarted.');return;}status('Cloud connection interrupted. Retrying…');}
   if(t===version)setTimeout(()=>poll(t),1000);
 }
-function controlsMask(){let mask=keyboard|pad;for(const n of pointers.values())mask|=1<<n;return mask&4095;}
-function resetControls(){keyboard=pad=0;keysDown.clear();pointers.clear();contacts.clear();touchId=null;touch=false;dirty=true;lastInput='';document.querySelectorAll('.active').forEach(b=>b.classList.remove('active'));}
+function controlsMask(){let mask=keyboard|pad;for(const n of pointers.values())mask|=n;return mask&4095;}
+function resetControls(){keyboard=pad=0;keysDown.clear();pointers.clear();contacts.clear();touchId=null;touch=false;x=y=0;dirty=true;urgentDirty=true;lastInput='';if(inputRAF){cancelAnimationFrame(inputRAF);inputRAF=0;}document.querySelectorAll('[data-bit].active').forEach(b=>b.classList.remove('active'));}
+function releaseTouches(){if(!pointers.size&&touchId===null)return;pointers.clear();contacts.clear();touchId=null;touch=false;changed(true);highlightButtons();}
 function closeControls(){
   const ws=controlSocket;controlSocket=null;controlReady=false;controlLatency=null;inputTimes.clear();
   if(ws){try{ws.close();}catch{}}
@@ -381,7 +395,7 @@ function openControls(t,attempt=0){
   function failure(){
     if(failed||t!==version||controlSocket!==ws)return;
     failed=true;clearTimeout(timer);closeControls();sendInput(true);
-    if(attempt<2)setTimeout(()=>{if(t===version&&!controlSocket)openControls(t,attempt+1);},1000*(attempt+1));
+    setTimeout(()=>{if(t===version&&!controlSocket)openControls(t,Math.min(attempt+1,5));},Math.min(1000*(attempt+1),5000));
   }
   try{
     const url=new URL(cloud+endpoint('/controls'));url.protocol='wss:';
@@ -401,104 +415,145 @@ function openControls(t,attempt=0){
     ws.onerror=failure;ws.onclose=failure;
   }catch{if(!ws){controlSocket=null;sendInput(true);}else failure();}
 }
+function scheduleInputRetry(){
+  if(inputRetry)return;
+  const t=version;inputRetry=setTimeout(()=>{inputRetry=0;if(t===version&&dirty)sendInput(false,urgentDirty);},16);
+}
 async function sendInput(force=false,urgent=false){
   if(!key||!role||busy)return;
   const t=version,state={mask:controlsMask(),x,y,touch},snapshot=JSON.stringify(state);
   if(!force&&!dirty&&lastInput===snapshot)return;
+  urgent=urgent||urgentDirty;
   const control=controlReady&&controlSocket?.readyState===WebSocket.OPEN?controlSocket:null;
   const video=streamReady&&streamSocket?.readyState===WebSocket.OPEN?streamSocket:null;
-  const oldest=inputTimes.values().next().value,stalled=oldest!==undefined&&performance.now()-oldest>350;
-  const candidates=urgent&&stalled?[video,control]:[control,video];
+  const oldest=inputTimes.values().next().value,stalled=oldest!==undefined&&performance.now()-oldest>Math.max(180,(controlLatency||60)*2.5);
+  const probing=stalled&&performance.now()-lastControlProbe>600;
+  const candidates=stalled&&!probing?[video,control]:[control,video];
   for(const ws of candidates){
-    if(!ws||ws.bufferedAmount>512)continue;
+    if(!ws||ws.bufferedAmount>256)continue;
     const seq=++inputSequence;
     try{
       ws.send(JSON.stringify({...state,seq}));
-      if(ws===controlSocket){inputTimes.set(seq,performance.now());if(inputTimes.size>40)inputTimes.delete(inputTimes.keys().next().value);}
-      dirty=false;lastInput=snapshot;lastInputAt=performance.now();return;
+      if(ws===controlSocket){lastControlProbe=performance.now();inputTimes.set(seq,lastControlProbe);if(inputTimes.size>40)inputTimes.delete(inputTimes.keys().next().value);}
+      dirty=urgentDirty=false;lastInput=snapshot;lastInputAt=performance.now();return;
     }catch{}
   }
-  // Never pile identical heartbeats on a congested socket. An urgent release can take a fresh HTTP path.
-  if((control||video)&&!urgent){dirty=true;return;}
-  if(inputBusy&&!urgent){dirty=true;return;}
-  const ownBusy=!inputBusy;inputBusy=true;dirty=false;lastInput=snapshot;lastInputAt=performance.now();
-  try{await api(endpoint('/input'),{...json({...state,seq:++inputSequence}),keepalive:urgent});}catch{if(t===version)dirty=true;}finally{if(t===version&&ownBusy){inputBusy=false;if(dirty)setTimeout(()=>{if(t===version)sendInput();},20);}}
+  // An edge (both press AND release) can use a fresh HTTP request if sockets are congested.
+  // Sequence numbers guarantee late retransmissions cannot re-hold a released button.
+  if(((control||video)||inputBusy)&&(!urgent||performance.now()-lastHttpEdge<35)){dirty=true;scheduleInputRetry();return;}
+  lastHttpEdge=performance.now();
+  const ownBusy=!inputBusy;inputBusy=true;dirty=urgentDirty=false;lastInput=snapshot;lastInputAt=performance.now();
+  try{await api(endpoint('/input'),{...json({...state,seq:++inputSequence}),keepalive:urgent});}
+  catch{if(t===version){dirty=true;urgentDirty||=urgent;scheduleInputRetry();}}
+  finally{if(t===version&&ownBusy){inputBusy=false;if(dirty)scheduleInputRetry();}}
 }
-function changed(urgent=false){dirty=true;sendInput(false,urgent);}
+function changed(edge=true){
+  dirty=true;urgentDirty||=edge;
+  if(edge){if(inputRAF){cancelAnimationFrame(inputRAF);inputRAF=0;}sendInput(false,true);}
+  else if(!inputRAF)inputRAF=requestAnimationFrame(()=>{inputRAF=0;sendInput();});
+}
 const kb={ArrowUp:4,ArrowDown:5,ArrowLeft:6,ArrowRight:7,KeyX:8,KeyZ:0,KeyA:9,KeyS:1,KeyQ:10,KeyW:11,Enter:3,ShiftLeft:2,ShiftRight:2};
 function gameActive(){return !!role&&!busy&&!$('play').hidden&&!document.hidden;}
-function refreshKeyboard(){let m=0;for(const k of keysDown)m|=1<<kb[k];if(m!==keyboard){const released=!!(keyboard&~m);keyboard=m;changed(released);highlightButtons();}}
+function refreshKeyboard(){let m=0;for(const k of keysDown)m|=1<<kb[k];if(m!==keyboard){keyboard=m;changed(true);highlightButtons();}}
 window.addEventListener('keydown',e=>{if(!gameActive()||!(e.code in kb)||e.target?.matches?.('input,select,textarea'))return;e.preventDefault();if(e.repeat)return;keysDown.add(e.code);refreshKeyboard();});
 window.addEventListener('keyup',e=>{if(e.code in kb){keysDown.delete(e.code);refreshKeyboard();if(gameActive()&&!e.target?.matches?.('input,select,textarea'))e.preventDefault();}});
 const buttons=[...document.querySelectorAll('[data-bit]')];
 function highlightButtons(){const mask=controlsMask();for(const b of buttons)b.classList.toggle('active',!!(mask&(1<<+b.dataset.bit)));}
-function pressContact(id,b){
-  if(!gameActive()||contacts.has(id))return;
-  contacts.set(id,b.closest('.control-side'));pointers.set(id,+b.dataset.bit);changed();highlightButtons();
+function maskAt(group,px,py,initial=null){
+  if(!group)return 0;
+  const r=group.getBoundingClientRect();
+  if(px<r.left-6||px>r.right+6||py<r.top-6||py>r.bottom+6)return 0;
+  if(group.classList.contains('cross')){
+    const dx=(px-(r.left+r.width/2))/(r.width/2),dy=(py-(r.top+r.height/2))/(r.height/2);
+    return (dx<-.30?1<<6:dx>.30?1<<7:0)|(dy<-.30?1<<4:dy>.30?1<<5:0);
+  }
+  const target=initial||document.elementFromPoint(px,py)?.closest('[data-bit]');
+  if(target&&group.contains(target))return 1<<+target.dataset.bit;
+  // A little tolerance for a thumb drifting just off a circular button.
+  for(const b of group.querySelectorAll('[data-bit]')){
+    const q=b.getBoundingClientRect();
+    if(px>=q.left-5&&px<=q.right+5&&py>=q.top-5&&py<=q.bottom+5)return 1<<+b.dataset.bit;
+  }
+  return 0;
+}
+function pressContact(id,target,px,py){
+  if(!gameActive()||contacts.has(id))return false;
+  const b=target.closest?.('[data-bit]'),cross=target.closest?.('.cross'),group=b?.closest('.face')||cross||b?.closest('.control-side');
+  if(!group)return false;
+  const mask=b&&!cross?1<<+b.dataset.bit:maskAt(group,px,py,b);
+  contacts.set(id,{group,button:b?.classList.contains('small-control')?b:null});pointers.set(id,mask);changed(true);highlightButtons();return true;
 }
 function moveContact(id,px,py){
-  if(!contacts.has(id))return false;
-  const group=contacts.get(id),b=document.elementFromPoint(px,py)?.closest('[data-bit]');
-  const before=pointers.get(id),after=b&&group?.contains(b)?+b.dataset.bit:undefined;
-  if(before!==after){if(after===undefined)pointers.delete(id);else pointers.set(id,after);changed(before!==undefined);highlightButtons();}
+  const contact=contacts.get(id);if(!contact)return false;
+  let mask;
+  if(contact.button){const r=contact.button.getBoundingClientRect();mask=px>=r.left-9&&px<=r.right+9&&py>=r.top-9&&py<=r.bottom+9?1<<+contact.button.dataset.bit:0;}
+  else mask=maskAt(contact.group,px,py);
+  if(mask!==(pointers.get(id)||0)){pointers.set(id,mask);changed(true);highlightButtons();}
   return true;
 }
 function releaseContact(id){
   const contact=contacts.delete(id),had=pointers.delete(id);
-  if(had){changed(true);highlightButtons();}
   if(touchId===id){touchId=null;touch=false;changed(true);return true;}
+  if(had){changed(true);highlightButtons();}
   return contact;
 }
-function touchPoint(target,px,py){
-  const r=target.getBoundingClientRect();if(!r.width||!r.height)return;
+function touchPoint(px,py){
+  const r=canvas.getBoundingClientRect();if(!r.width||!r.height)return;
   const fx=(px-r.left)/r.width,fy=(py-r.top)/r.height;
-  const lower=target===bottomScreen,inside=fx>=0&&fx<=1&&fy>=(lower?0:.5)&&fy<=1;
-  const nx=Math.round(Math.max(-1,Math.min(1,fx*2-1))*32767),ny=Math.round(Math.max(-1,Math.min(1,(lower ? .5+.5*fy : fy)*2-1))*32767);
+  const lx=wideLayout?fx*2-1:fx,ly=wideLayout?fy:fy*2-1;
+  const inside=lx>=0&&lx<=1&&ly>=0&&ly<=1;
+  const nx=Math.round(Math.max(-1,Math.min(1,lx*2-1))*32767),ny=Math.round(Math.max(0,Math.min(1,ly))*32767);
   if(x===nx&&y===ny&&touch===inside)return;
-  const released=touch&&!inside;x=nx;y=ny;touch=inside;changed(released);
+  const edge=touch!==inside;x=nx;y=ny;touch=inside;changed(edge);
 }
-function startStylus(id,target,px,py){
-  if(!gameActive()||touchId!==null||target===topScreen)return;
-  const r=target.getBoundingClientRect();if(target===canvas&&py<r.top+r.height/2)return;
-  touchId=id;touchPoint(target,px,py);
+function startStylus(id,px,py){
+  if(!gameActive()||touchId!==null)return false;
+  const r=canvas.getBoundingClientRect();
+  if(wideLayout?px<r.left+r.width/2:py<r.top+r.height/2)return false;
+  touchId=id;touchPoint(px,py);return true;
 }
-// Real touch events are primary on iOS. Pointer capture is only used for mouse/pen and pointer-only browsers.
-const nativeTouch='ontouchstart' in window||typeof window.TouchEvent==='function';
-const pointerId=e=>'p:'+e.pointerId,touchKey=t=>'t:'+t.identifier;
-const ignoredPointer=e=>nativeTouch&&e.pointerType==='touch';
-for(const b of buttons){
-  b.addEventListener('pointerdown',e=>{if(ignoredPointer(e)||!gameActive())return;e.preventDefault();pressContact(pointerId(e),b);try{b.setPointerCapture(e.pointerId);}catch{}});
-  b.addEventListener('lostpointercapture',e=>releaseContact(pointerId(e)));
+// Use one pointer event path, including iPhone multi-touch. Capture every contact independently.
+const stage=$('stage'),pointerId=e=>'p:'+e.pointerId,touchKey=t=>'t:'+t.identifier;
+function startContact(id,target,px,py){return target===canvas?startStylus(id,px,py):pressContact(id,target,px,py);}
+if('PointerEvent' in window){
+  stage.addEventListener('pointerdown',e=>{if(e.pointerType==='mouse'&&e.button!==0)return;if(startContact(pointerId(e),e.target,e.clientX,e.clientY)){e.preventDefault();try{stage.setPointerCapture(e.pointerId);}catch{}}},{passive:false});
+  window.addEventListener('pointermove',e=>{const id=pointerId(e);if(touchId===id)touchPoint(e.clientX,e.clientY);else moveContact(id,e.clientX,e.clientY);},true);
+  for(const n of ['pointerup','pointercancel','lostpointercapture'])window.addEventListener(n,e=>releaseContact(pointerId(e)),true);
+}else{
+  // Fallback for legacy browsers without Pointer Events.
+  stage.addEventListener('touchstart',e=>{let handled=false;for(const t of Array.from(e.changedTouches||[]))handled=startContact(touchKey(t),t.target,t.clientX,t.clientY)||handled;if(handled)e.preventDefault();},{passive:false});
+  window.addEventListener('touchmove',e=>{let handled=false;for(const t of Array.from(e.changedTouches||[])){const id=touchKey(t);if(touchId===id){touchPoint(t.clientX,t.clientY);handled=true;}else handled=moveContact(id,t.clientX,t.clientY)||handled;}if(handled)e.preventDefault();},{passive:false,capture:true});
+  for(const n of ['touchend','touchcancel'])window.addEventListener(n,e=>{let handled=false;for(const t of Array.from(e.changedTouches||[]))handled=releaseContact(touchKey(t))||handled;const present=new Set(Array.from(e.touches||[],touchKey));for(const id of [...contacts.keys(),touchId])if(id&&!present.has(id))handled=releaseContact(id)||handled;if(handled&&e.cancelable)e.preventDefault();},{passive:false,capture:true});
 }
-for(const target of [canvas,bottomScreen]){
-  target.addEventListener('pointerdown',e=>{if(ignoredPointer(e)||!gameActive())return;e.preventDefault();startStylus(pointerId(e),target,e.clientX,e.clientY);try{target.setPointerCapture(e.pointerId);}catch{}});
-  target.addEventListener('lostpointercapture',e=>releaseContact(pointerId(e)));
-}
-window.addEventListener('pointermove',e=>{if(ignoredPointer(e))return;const id=pointerId(e);if(touchId===id)touchPoint(wideLayout?bottomScreen:canvas,e.clientX,e.clientY);else moveContact(id,e.clientX,e.clientY);},true);
-for(const n of ['pointerup','pointercancel'])window.addEventListener(n,e=>{if(!ignoredPointer(e))releaseContact(pointerId(e));},true);
-$('play').addEventListener('touchstart',e=>{
-  if(!nativeTouch||!gameActive())return;let handled=false;
-  for(const t of Array.from(e.changedTouches||[])){const b=t.target.closest?.('[data-bit]'),id=touchKey(t);if(b){pressContact(id,b);handled=true;}else if(t.target===canvas||t.target===bottomScreen){startStylus(id,t.target,t.clientX,t.clientY);handled=true;}}
-  if(handled)e.preventDefault();
-},{passive:false});
-window.addEventListener('touchmove',e=>{
-  if(!nativeTouch)return;let handled=false;
-  for(const t of Array.from(e.changedTouches||[])){const id=touchKey(t);if(touchId===id){touchPoint(wideLayout?bottomScreen:canvas,t.clientX,t.clientY);handled=true;}else if(moveContact(id,t.clientX,t.clientY))handled=true;}
-  if(handled)e.preventDefault();
-},{passive:false,capture:true});
-for(const n of ['touchend','touchcancel'])window.addEventListener(n,e=>{
-  if(!nativeTouch)return;let handled=false;
-  for(const t of Array.from(e.changedTouches||[]))if(releaseContact(touchKey(t)))handled=true;
-  // Recover from missing changedTouches when Safari cancels a gesture.
-  const present=new Set(Array.from(e.touches||[],touchKey));
-  for(const id of [...contacts.keys(),touchId])if(typeof id==='string'&&id.startsWith('t:')&&!present.has(id))if(releaseContact(id))handled=true;
-  if(handled&&e.cancelable)e.preventDefault();
-},{passive:false,capture:true});
+stage.addEventListener('contextmenu',e=>e.preventDefault());
 function allReleased(){resetControls();changed(true);}
-window.addEventListener('blur',allReleased);window.addEventListener('pagehide',allReleased);
-document.addEventListener('visibilitychange',()=>{if(document.hidden)allReleased();});
-function gamepad(){let m=0;try{const g=[...(navigator.getGamepads?.()||[])].find(p=>p?.connected&&p.mapping==='standard');if(g&&gameActive()&&document.hasFocus()){const map={0:0,1:8,2:1,3:9,4:10,5:11,8:2,9:3,12:4,13:5,14:6,15:7};for(const [b,bit] of Object.entries(map))if(g.buttons[b]?.pressed)m|=1<<bit;if(g.axes[0]<-.45)m|=1<<6;if(g.axes[0]>.45)m|=1<<7;if(g.axes[1]<-.45)m|=1<<4;if(g.axes[1]>.45)m|=1<<5;}}catch{}if(m!==pad){const released=!!(pad&~m);pad=m;changed(released);highlightButtons();}requestAnimationFrame(gamepad);}
-requestAnimationFrame(gamepad);setInterval(()=>{if(controlsMask()||touch||dirty||performance.now()-lastInputAt>750)sendInput(true);},60);
+window.addEventListener('blur',()=>{focusActive=false;allReleased();});window.addEventListener('focus',()=>{focusActive=true;});
+window.addEventListener('pagehide',allReleased);
+document.addEventListener('visibilitychange',()=>{if(document.hidden)allReleased();else focusActive=true;});
+function updateController(present){
+  if(present===controllerPresent)return;
+  controllerPresent=present;releaseTouches();
+  if(present){autoImmersive=!immersive;if(autoImmersive)enterFullscreen(false);else applyLayout();}
+  else{pad=0;changed(true);highlightButtons();if(autoImmersive)exitFullscreen();else applyLayout();}
+}
+function gamepad(){
+  let m=0,g=null;
+  try{g=[...(navigator.getGamepads?.()||[])].find(p=>p?.connected&&p.mapping==='standard')||null;}catch{}
+  const active=gameActive(),automatic=$('controllerMode').value==='auto';
+  updateController(!!g&&active&&automatic);
+  if(g&&active&&focusActive){
+    // Match physical positions, not the reversed Nintendo/Xbox button labels.
+    const map={0:0,1:8,2:1,3:9,4:10,5:11,8:2,9:3,12:4,13:5,14:6,15:7};
+    for(const [b,bit] of Object.entries(map))if(g.buttons[b]?.pressed)m|=1<<bit;
+    if(g.axes[0]<-.42)m|=1<<6;if(g.axes[0]>.42)m|=1<<7;if(g.axes[1]<-.42)m|=1<<4;if(g.axes[1]>.42)m|=1<<5;
+  }
+  if(m!==pad){pad=m;changed(true);highlightButtons();}
+  requestAnimationFrame(gamepad);
+}
+requestAnimationFrame(gamepad);
+// Send edges immediately, refresh held input to satisfy the server watchdog,
+// but avoid flooding the low-latency channel with repeated neutral snapshots.
+setInterval(()=>{const elapsed=performance.now()-lastInputAt;if(dirty)sendInput(false,urgentDirty);else if(elapsed>((controlsMask()||touch)?75:1000))sendInput(true);},25);
 const invite=parseInvite(location.hash);if(invite)$('joinCode').value=invite.code+'.'+invite.secret;
 // The game library may be blocked by Safari; do not delay authentication or button handlers.
 update();

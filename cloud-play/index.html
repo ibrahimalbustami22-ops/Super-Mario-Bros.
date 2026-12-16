@@ -38,7 +38,7 @@
 body.landscape-playing,body.fullscreen-playing{overflow:hidden;overscroll-behavior:none}
 body.landscape-playing #play,body.fullscreen-playing #play,#play:fullscreen{
   position:fixed;inset:0;z-index:1000;margin:0;border:0;border-radius:0;background:#0c1017;
-  display:flex;flex-direction:column;max-width:none;width:100%;height:100vh;height:100dvh;
+  display:flex;flex-direction:column;max-width:none;width:100%;height:100vh;height:var(--play-height,100dvh);width:var(--play-width,100%);
   padding:max(5px,env(safe-area-inset-top)) max(5px,env(safe-area-inset-right)) max(5px,env(safe-area-inset-bottom)) max(5px,env(safe-area-inset-left));
   gap:5px;touch-action:none;
 }
@@ -123,6 +123,10 @@ body.fullscreen-playing .control-side .small-control:first-child{grid-row:1!impo
 body.fullscreen-playing .control-side .small-control:last-child{grid-row:3!important}
 #soundOverlay{display:none;position:absolute;z-index:4;left:max(8px,env(safe-area-inset-left));top:max(8px,env(safe-area-inset-top));width:38px;height:38px;margin:0;padding:0;background:#1119;border:1px solid #fff7;border-radius:50%;font-size:17px;line-height:1}
 body.fullscreen-playing #soundOverlay{display:block}
+#layoutOverlay{display:none;position:absolute;z-index:4;left:calc(max(8px,env(safe-area-inset-left)) + 46px);top:max(8px,env(safe-area-inset-top));width:auto;height:38px;padding:0 10px;margin:0;background:#111b;border:1px solid #fff7;border-radius:12px;line-height:1;font-size:12px;color:white}
+body.fullscreen-playing #layoutOverlay{display:block}
+body.controller-playing #screenHolder{width:100%;height:100%;min-width:0;min-height:0}
+
 body.fullscreen-playing #exitImmersive{z-index:4;background:#1119;border-color:#fff7;border-radius:50%}
 @media(max-height:280px) and (orientation:landscape){
   body.fullscreen-playing.landscape-playing #play{--key:clamp(25px,11.6dvh,42px);--pad-gap:2px}
@@ -172,6 +176,7 @@ body.fullscreen-playing #soundDiagnostic{display:none}
 <button id="soundToggle" type="button" aria-pressed="true">Sound on</button><button id="fullscreenToggle" type="button" aria-pressed="false">⛶ Fullscreen</button><button id="playInvite" type="button" hidden>Copy invite</button><button id="playLeave" type="button">Leave</button>
 </div>
 <button id="soundOverlay" type="button" aria-label="Sound" aria-pressed="true" title="Sound">🔊</button>
+<button id="layoutOverlay" type="button" aria-label="Change screen layout" title="Change screen layout">Layout ↔</button>
 <button id="exitImmersive" type="button" aria-label="Exit fullscreen" title="Exit fullscreen">⤢</button>
 <p id="playInfo" aria-live="off"></p>
 <div id="stage">
@@ -179,6 +184,6 @@ body.fullscreen-playing #soundDiagnostic{display:none}
 <div class="control-side left-pad"><button class="small-control" data-bit="10">L</button><div class="cross"><button class="up" data-bit="4">↑</button><button class="left" data-bit="6">←</button><button class="right" data-bit="7">→</button><button class="down" data-bit="5">↓</button></div><button class="small-control" data-bit="2">SELECT</button></div>
 <div class="control-side right-pad"><button class="small-control" data-bit="11">R</button><div class="face"><button class="x" data-bit="9">X</button><button class="y" data-bit="1">Y</button><button class="a" data-bit="8">A</button><button class="b" data-bit="0">B</button></div><button class="small-control" data-bit="3">START</button></div>
 </div>
-<p id="stats">Waiting for cloud emulator…</p><p id="soundDiagnostic" hidden></p><small id="layoutHelp">Keyboard: arrows, X/A, Z/B, A/X, S/Y, Q/L, W/R, Enter/Start, Shift/Select. Touch the lower screen (right screen in landscape). Xbox: connect your controller and press any button to enter fullscreen.</small>
+<p id="stats">Waiting for cloud emulator…</p><p id="soundDiagnostic" hidden></p><small id="layoutHelp">Keyboard: arrows, X/A, Z/B, A/X, S/Y, Q/L, W/R, Enter/Start, Shift/Select. Touch the lower screen (right screen in landscape). Xbox: A→B, B→A, X→Y, Y→X, LT/LB→L, RT/RB→R. Press a controller button to enter fullscreen. Tap the layout control to switch screens.</small>
 </section>
-</main><script type="module" src="main.js?v=latency-v4-20261216"></script><script>setTimeout(()=>{const s=document.getElementById("status");if(s.textContent==="Connecting to Firebase…"){s.textContent="Could not load Firebase. Check your internet and refresh.";document.getElementById("hostHelp").textContent=s.textContent;}},20000);</script></body></html>
+</main><script type="module" src="main.js?v=stable-v5-20261216"></script><script>setTimeout(()=>{const s=document.getElementById("status");if(s.textContent==="Connecting to Firebase…"){s.textContent="Could not load Firebase. Check your internet and refresh.";document.getElementById("hostHelp").textContent=s.textContent;}},20000);</script></body></html>

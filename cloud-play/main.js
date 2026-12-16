@@ -26,6 +26,8 @@ let keyboard=0,pad=0,pointers=new Map(),touchId=null,x=0,y=0,touch=false;
 let streamSocket=null,streamDecoder=null,streamReady=false,streamMode='connecting',streamFrames=0,streamSample=0;
 let pendingDisplay=null,displayRAF=0,streamTarget=60,pendingRate=0,rateSentAt=0,streamStarted=0,pingMs=null,videoAverage=null,minimumPing=null,slowSamples=0,goodSamples=0,retried60=false,lastKeyRequest=0,lastRateChange=0,lastVideoAck=null;
 let backendReady=null,backendBuild='';
+let streamGeneration=0,desiredRate=60,desiredQuality='balanced',streamQuality=null,qualitySupported=false,qualityPending=null,qualitySentAt=0,qualityChangedAt=0,liveBaseline=null,liveBehind=null,staleSince=0,lastVideoRepair=0,videoRepairs=0,lastControlRepair=0;
+const clock=()=>performance.now();
 async function checkBackend(){
   if(!cloudReady)return;
   try{
@@ -95,7 +97,7 @@ function display(){
   $('play').hidden=true;$('stats').textContent='Starting cloud emulator…';resetControls();applyLayout();
 }
 function play(t){
-  active(t);busy=false;inputSequence=0;pressTimes.clear();lastSentMask=0;lastSentTouch=false;pressFrameMs=coreWaitMs=serverFrameMs=decodeMs=null;pressFrameAt=0;inputBusy=false;lastInputAt=0;$('play').hidden=false;$('playInvite').hidden=role!=='host'||roomCapacity<2;if(roomCapacity===1)$('room').hidden=true;update();applyLayout();backingCtx.fillStyle='#000';backingCtx.fillRect(0,0,256,384);paintDisplay();lastFrame=0;streamFrames=0;streamSample=Date.now();openControls(t);openStream(t);void checkBackend();audioAttempts=0;audioUnavailable=false;void unlockAudio();poll(t);
+  active(t);busy=false;inputSequence=0;pressTimes.clear();lastSentMask=0;lastSentTouch=false;pressFrameMs=coreWaitMs=serverFrameMs=decodeMs=null;pressFrameAt=0;liveBaseline=liveBehind=null;staleSince=lastVideoRepair=lastControlRepair=videoRepairs=0;desiredRate=$('videoSpeed').value==='30'?30:60;desiredQuality=$('videoSpeed').value==='60'?'high':'balanced';inputBusy=false;lastInputAt=0;$('play').hidden=false;$('playInvite').hidden=role!=='host'||roomCapacity<2;if(roomCapacity===1)$('room').hidden=true;update();applyLayout();backingCtx.fillStyle='#000';backingCtx.fillRect(0,0,256,384);paintDisplay();lastFrame=0;streamFrames=0;streamSample=Date.now();openControls(t);openStream(t);void checkBackend();audioAttempts=0;audioUnavailable=false;void unlockAudio();poll(t);
 }
 async function host(){
   if(busy||role)return;
@@ -216,7 +218,13 @@ function fitScreen(){
 let layoutRAF=0;
 function applyLayout(){
   const mode=$('layoutMode').value;
-  const wide=!playEl.hidden&&(mode==='landscape'||(mode==='auto'&&landscapeQuery.matches));
+  const vv=window.visualViewport;const vw=vv?.width||window.innerWidth,vh=vv?.height||window.innerHeight;
+  // The actual visible viewport is more reliable than orientation media queries during iOS fullscreen rotation.
+  const wideViewport=Number.isFinite(vw)&&Number.isFinite(vh)&&Math.abs(vw-vh)>8?vw>vh:landscapeQuery.matches;
+  const wide=!playEl.hidden&&(mode==='landscape'||(mode==='auto'&&wideViewport));
+  if(!playEl.hidden){playEl.style.setProperty?.('--play-width',Math.floor(vw)+'px');playEl.style.setProperty?.('--play-height',Math.floor(vh)+'px');}
+  $('layoutOverlay').textContent=mode==='auto'?'Auto '+(wide?'↔':'↕'):mode==='landscape'?'Wide ↔':'Tall ↕';
+  $('layoutOverlay').setAttribute('aria-label','Screen layout: '+mode+'. Tap to change.');
   document.body.classList.toggle('landscape-playing',wide);
   document.body.classList.toggle('controller-playing',controllerPresent&&!playEl.hidden);
   if(wide!==wideLayout){
@@ -226,7 +234,6 @@ function applyLayout(){
   }
   // Most phones benefit from putting the two pads at opposite ends of a short bottom dock
   // when it gives the screens more space. Wider displays retain the outer-edge side pads.
-  const vw=window.visualViewport?.width||window.innerWidth,vh=window.visualViewport?.height||window.innerHeight;
   const keySize=Math.max(27,Math.min(vw*.058,vh*.13,50));
   const sideWidth=Math.max(0,vw-2*(3*keySize+6)-24);
   const sideScale=Math.min(sideWidth/512,vh/192);
@@ -236,10 +243,17 @@ function applyLayout(){
 }
 $('fullSize').onchange=()=>{try{localStorage.setItem('ds-cloud-fullsize',$('fullSize').value);}catch{}updateFullscreen();};
 $('layoutMode').onchange=()=>{try{localStorage.setItem('ds-cloud-layout',$('layoutMode').value);}catch{}applyLayout();};
+$('layoutOverlay').onclick=()=>{const modes=['auto','landscape','portrait'];const mode=$('layoutMode');mode.value=modes[(modes.indexOf(mode.value)+1)%modes.length];mode.onchange();};
 $('controllerMode').onchange=()=>{try{localStorage.setItem('ds-cloud-controller',$('controllerMode').value);}catch{}if($('controllerMode').value==='touch')updateController(false);};
-window.addEventListener('resize',applyLayout);
-window.visualViewport?.addEventListener('resize',applyLayout);
-landscapeQuery.addEventListener?.('change',applyLayout);
+let rotationTimers=[];
+function refreshRotation(){
+  applyLayout();for(const t of rotationTimers)clearTimeout(t);
+  rotationTimers=[setTimeout(applyLayout,80),setTimeout(applyLayout,300)];
+}
+window.addEventListener('resize',refreshRotation);
+window.visualViewport?.addEventListener('resize',refreshRotation);
+landscapeQuery.addEventListener?.('change',refreshRotation);
+window.screen?.orientation?.addEventListener?.('change',refreshRotation);
 if(typeof ResizeObserver==='function')new ResizeObserver(fitScreen).observe(holder);
 function paintDisplay(source=backing){
   // Composite the two halves into ONE visible canvas in a single paint.
@@ -360,9 +374,9 @@ $('soundToggle').onclick=$('soundOverlay').onclick=toggleSound;
 updateSoundUI();
 function clearDisplay(){if(displayRAF)cancelAnimationFrame(displayRAF);displayRAF=0;if(pendingDisplay){try{pendingDisplay.close();}catch{}pendingDisplay=null;}}
 function closeStream(){
-  const old=streamSocket,decoder=streamDecoder;streamSocket=null;streamDecoder=null;streamReady=false;lastVideoAck=null;clearDisplay();
+  const old=streamSocket,decoder=streamDecoder;streamGeneration++;streamSocket=null;streamDecoder=null;streamReady=false;lastVideoAck=null;clearDisplay();
   if(decoder){try{decoder.close();}catch{}}
-  if(old){try{old.close();}catch{}}
+  if(old){try{old.onopen=old.onmessage=old.onerror=old.onclose=null;old.close();}catch{}}
 }
 async function renderFrame(blob,t,expected=null){
   if(t!==version)return;
@@ -382,13 +396,22 @@ function streamControl(message){
   try{streamSocket.send(JSON.stringify(message));return true;}catch{return false;}
 }
 function targetRate(rate){
-  if(!streamMode.startsWith('H.264')||rate===streamTarget)return;
+  desiredRate=rate;if(!streamMode.startsWith('H.264')||rate===streamTarget)return;
   if(pendingRate===rate&&Date.now()-rateSentAt<1500)return;
   if(streamControl({type:'rate',fps:rate})){pendingRate=rate;rateSentAt=Date.now();}
 }
 function askKeyframe(){if(Date.now()-lastKeyRequest>=250&&streamControl({type:'keyframe'}))lastKeyRequest=Date.now();}
-function readFrameTiming(buffer,offset){
-  const v=new DataView(buffer);return {press:v.getFloat64(offset),core:v.getUint16(offset+8),age:v.getUint16(offset+10),received:performance.now()};
+function readFrameTiming(buffer,offset,timingVersion=1){
+  const v=new DataView(buffer),received=clock();
+  const captured=timingVersion===2?v.getFloat64(offset+12):null;
+  if(captured!==null&&Number.isFinite(captured)&&captured>0){
+    // Compare clock offsets, not absolute client/server times. The minimum difference includes
+    // the best observed network path; later increases reveal stale video, even with a high FPS.
+    const offset=received-captured;liveBaseline=liveBaseline===null?offset:Math.min(liveBaseline,offset);
+    const behind=Math.max(0,offset-liveBaseline);liveBehind=Math.round(behind);
+    if(behind>175){if(!staleSince)staleSince=received;}else if(behind<90)staleSince=0;
+  }
+  return {press:v.getFloat64(offset),core:v.getUint16(offset+8),age:v.getUint16(offset+10),received};
 }
 function observeFrame(meta){
   if(!meta)return;
@@ -400,27 +423,47 @@ function observeFrame(meta){
     for(const k of pressTimes.keys())if(k<=meta.press)pressTimes.delete(k);
   }
 }
+function targetQuality(q){
+  desiredQuality=q;if(!qualitySupported||!streamMode.startsWith('H.264')||q===streamQuality)return;
+  if(qualityPending===q&&Date.now()-qualitySentAt<2000)return;
+  if(streamControl({type:'quality',quality:q})){qualityPending=q;qualitySentAt=Date.now();qualityChangedAt=Date.now();}
+}
 function adaptiveRate(displayFps,emulatorFps,peerFps){
   if(!streamMode.startsWith('H.264')||Date.now()-streamStarted<2500)return;
   const selected=$('videoSpeed').value;
-  if(selected==='60'||selected==='30'){targetRate(Number(selected));return;}
+  if(selected==='60'||selected==='30'){
+    targetRate(Number(selected));targetQuality(selected==='60'?'high':'balanced');return;
+  }
   const speed=Math.min(Number(emulatorFps),Number(peerFps));if(!Number.isFinite(speed))return;
   videoAverage=videoAverage===null?displayFps:.35*displayFps+.65*videoAverage;
-  const fresh=performance.now()-pressFrameAt<2500;
+  const fresh=clock()-pressFrameAt<2500;
   const excess=fresh&&pressFrameMs!==null&&controlLatency!==null&&pressFrameMs-controlLatency>100;
-  const queued=serverFrameMs!==null&&serverFrameMs>48||decodeMs!==null&&decodeMs>45;
-  if(streamTarget===60){
-    slowSamples=(speed<53||videoAverage<39||excess&&queued||(minimumPing!==null&&pingMs>minimumPing+85))?slowSamples+1:0;goodSamples=0;
-    if(slowSamples>=3&&Date.now()-lastRateChange>3500)targetRate(30);
+  const queued=(serverFrameMs!==null&&serverFrameMs>48)||(decodeMs!==null&&decodeMs>45)||(liveBehind!==null&&liveBehind>75);
+  const bad=speed<53||videoAverage<(streamTarget===60?43:24)||queued||(minimumPing!==null&&pingMs>minimumPing+65);
+  if(bad){
+    slowSamples++;goodSamples=0;
+    if(slowSamples>=2&&qualitySupported&&desiredQuality!=='low'&&Date.now()-qualityChangedAt>2500){
+      targetQuality('low');slowSamples=0;return;
+    }
+    // Preserve 60 FPS through brief congestion; reduce capture rate only as a second step.
+    if(streamTarget===60&&slowSamples>=4&&Date.now()-lastRateChange>5000&&(!qualitySupported||Date.now()-qualityChangedAt>4500)){
+      targetRate(30);slowSamples=0;
+    }
   }else{
-    slowSamples=0;goodSamples=(speed>=57&&videoAverage>=26&&!queued&&!excess&&(minimumPing===null||pingMs<minimumPing+40))?goodSamples+1:0;
-    if(goodSamples>=6&&Date.now()-lastRateChange>12000)targetRate(60);
+    slowSamples=0;
+    goodSamples=(speed>=57&&videoAverage>=(streamTarget===60?49:26)&&!excess&&(minimumPing===null||pingMs<minimumPing+40))?goodSamples+1:0;
+    if(goodSamples>=18&&Date.now()-lastRateChange>20000&&Date.now()-qualityChangedAt>20000){
+      if(streamTarget!==60)targetRate(60);
+      else if(qualitySupported&&desiredQuality==='low')targetQuality('balanced');
+      goodSamples=0;
+    }
   }
 }
-$('videoSpeed').onchange=()=>{slowSamples=goodSamples=0;videoAverage=null;retried60=false;const v=$('videoSpeed').value;if(v!=='auto')targetRate(Number(v));else targetRate(60);};
+$('videoSpeed').onchange=()=>{slowSamples=goodSamples=0;videoAverage=null;retried60=false;const v=$('videoSpeed').value;targetRate(v==='30'?30:60);targetQuality(v==='60'?'high':'balanced');};
 async function openStream(t,preferH264=true,attempt=0){
-  streamMode='connecting';streamReady=false;streamTarget=60;pendingRate=0;streamStarted=Date.now();pingMs=null;minimumPing=null;videoAverage=null;slowSamples=goodSamples=0;retried60=false;lastRateChange=Date.now();
-  let ws,decodeBusy=false,latestJPEG=null,jpegFlow=false,timer=null,fellBack=false,config=null,codecMode='jpeg',waitingKey=true,lastTimestamp=0,firstDecoded=false,flow=false,lastWireSeq=-1,timingEnabled=false;
+  const generation=++streamGeneration;
+  streamMode='connecting';streamReady=false;streamTarget=60;streamQuality=null;qualitySupported=false;qualityPending=null;staleSince=0;liveBaseline=liveBehind=null;pendingRate=0;streamStarted=Date.now();pingMs=null;minimumPing=null;videoAverage=null;slowSamples=goodSamples=0;retried60=false;lastRateChange=Date.now();
+  let ws,decodeBusy=false,latestJPEG=null,jpegFlow=false,timer=null,fellBack=false,config=null,codecMode='jpeg',waitingKey=true,lastTimestamp=0,firstDecoded=false,flow=false,lastWireSeq=-1,timingEnabled=0;
   const decodedMeta=new Map();
   function ack(seq){if(seq===null||seq===undefined)return;lastVideoAck=lastVideoAck===null?seq:Math.max(seq,lastVideoAck);streamControl({type:'video_ack',seq:lastVideoAck});}
   if(preferH264&&typeof VideoDecoder==='function'&&typeof EncodedVideoChunk==='function'){
@@ -428,23 +471,23 @@ async function openStream(t,preferH264=true,attempt=0){
     try{if((await VideoDecoder.isConfigSupported(candidate)).supported)config=candidate;}catch{}
     if(!config){delete candidate.hardwareAcceleration;try{if((await VideoDecoder.isConfigSupported(candidate)).supported)config=candidate;}catch{}}
   }
-  if(t!==version)return;
+  if(t!==version||generation!==streamGeneration)return;
   function fallback(){
-    if(fellBack||t!==version)return;
+    if(fellBack||t!==version||generation!==streamGeneration||(ws&&streamSocket!==ws))return;
     fellBack=true;clearTimeout(timer);closeStream();
-    if(attempt<2){streamMode='Reconnecting video';setTimeout(()=>{if(t===version&&!streamSocket)openStream(t,preferH264,attempt+1);},350*(attempt+1));}
+    if(attempt<2){const closedGeneration=streamGeneration;streamMode='Reconnecting video';setTimeout(()=>{if(t===version&&closedGeneration===streamGeneration&&!streamSocket)openStream(t,preferH264,attempt+1);},350*(attempt+1));}
     else{streamMode='HTTP fallback';frameLoop(t);setTimeout(()=>{if(t===version&&streamMode==='HTTP fallback')openStream(t,true);},12000);}
     sendInput(true);
   }
   function jpegFallback(){
-    if(fellBack||t!==version||streamSocket!==ws)return;
+    if(fellBack||t!==version||generation!==streamGeneration||streamSocket!==ws)return;
     fellBack=true;clearTimeout(timer);closeStream();openStream(t,false);
   }
   function startDecoder(){
     if(!config)throw Error('H.264 unavailable');
     const decoder=new VideoDecoder({
       output:frame=>{
-        if(t!==version||streamSocket!==ws){frame.close();return;}
+        if(t!==version||generation!==streamGeneration||streamSocket!==ws){frame.close();return;}
         firstDecoded=true;
         // The compositor will present the latest canvas at the next refresh; don't wait
         // for another requestAnimationFrame before submitting this decoded frame.
@@ -459,16 +502,17 @@ async function openStream(t,preferH264=true,attempt=0){
     const url=new URL(cloud+endpoint('/stream'));url.protocol='wss:';
     ws=new WebSocket(url);streamSocket=ws;ws.binaryType='arraybuffer';
     timer=setTimeout(fallback,5000);
-    ws.onopen=()=>{if(t===version&&streamSocket===ws)ws.send(JSON.stringify({key,codec:config?'h264':'jpeg',flow:1,fresh:1,timing:1}));};
+    ws.onopen=()=>{if(t===version&&streamSocket===ws)ws.send(JSON.stringify({key,codec:config?'h264':'jpeg',flow:1,fresh:1,timing:1,live:1,quality:desiredQuality}));};
     ws.onmessage=async event=>{
       if(t!==version||streamSocket!==ws)return;
       if(typeof event.data==='string'){
         let msg;try{msg=JSON.parse(event.data);}catch{return;}
         if(typeof msg.pong==='number'){const ms=Math.max(0,Math.round(performance.now()-msg.pong));pingMs=pingMs===null?ms:Math.round(.4*ms+.6*pingMs);minimumPing=minimumPing===null?ms:Math.min(minimumPing,ms);return;}
+        if(['high','balanced','low'].includes(msg.quality)){qualitySupported=true;streamQuality=msg.quality;qualityPending=null;qualityChangedAt=Date.now();if(!msg.ready&&!msg.codec){slowSamples=goodSamples=0;return;}}
         if(msg.rate===30||msg.rate===60){streamTarget=msg.rate;pendingRate=0;videoAverage=null;slowSamples=goodSamples=0;lastRateChange=Date.now();return;}
         if(msg.ready||msg.codec){
           try{
-            timingEnabled=msg.timing===1;
+            timingEnabled=msg.timing===2?2:msg.timing===1?1:0;
             if(msg.codec==='h264'){
               codecMode='h264';flow=msg.flow===1;lastWireSeq=-1;startDecoder();streamMode='H.264 / WebSocket';
             }else{
@@ -476,7 +520,7 @@ async function openStream(t,preferH264=true,attempt=0){
               codecMode='jpeg';jpegFlow=msg.jpegFlow===1;lastVideoAck=null;streamMode='JPEG / WebSocket';
             }
             clearTimeout(timer);streamReady=true;streamStarted=Date.now();sendInput(true);
-            if(codecMode==='h264'&&$('videoSpeed').value==='30')targetRate(30);
+            if(codecMode==='h264'){targetRate(desiredRate);targetQuality(desiredQuality);}
           }catch{jpegFallback();}
         }
         return;
@@ -485,12 +529,12 @@ async function openStream(t,preferH264=true,attempt=0){
       if(codecMode==='h264'){
         const decoder=streamDecoder;if(!decoder||decoder.state!=='configured')return;
         try{
-          const packet=new Uint8Array(event.data),base=flow?5:1,header=base+(timingEnabled?12:0);if(packet.length<=header)return;
+          const packet=new Uint8Array(event.data),base=flow?5:1,header=base+(timingEnabled===2?20:timingEnabled===1?12:0);if(packet.length<=header)return;
           const keyframe=packet[0]===1;
           let gap=false,seq=null;
           if(flow){seq=new DataView(event.data).getUint32(1);gap=lastWireSeq>=0&&seq!==lastWireSeq+1;lastWireSeq=seq;if(!timingEnabled)ack(seq);}
-          const meta=timingEnabled?readFrameTiming(event.data,base):null;
-          if(decoder.decodeQueueSize>=3||gap){decoder.reset();decoder.configure(config);decodedMeta.clear();waitingKey=true;clearDisplay();if(!keyframe)askKeyframe();}
+          const meta=timingEnabled?readFrameTiming(event.data,base,timingEnabled):null;
+          if(decoder.decodeQueueSize>=3||gap){decoder.reset();decoder.configure(config);decodedMeta.clear();firstDecoded=false;waitingKey=true;clearDisplay();if(!keyframe)askKeyframe();}
           if(waitingKey&&!keyframe){ack(seq);askKeyframe();return;}
           waitingKey=false;lastTimestamp=Math.max(lastTimestamp+1,Math.round(performance.now()*1000));
           if(timingEnabled){decodedMeta.set(lastTimestamp,{timing:meta,seq});if(decodedMeta.size>24)decodedMeta.delete(decodedMeta.keys().next().value);}
@@ -501,10 +545,10 @@ async function openStream(t,preferH264=true,attempt=0){
         }catch{jpegFallback();}
       }else{
         // New servers wrap JPEG frames in a sequence header for bounded in-flight video.
-        const base=jpegFlow?4:0,header=base+(timingEnabled?12:0);if(event.data.byteLength<=header)return;
+        const base=jpegFlow?4:0,header=base+(timingEnabled===2?20:timingEnabled===1?12:0);if(event.data.byteLength<=header)return;
         const seq=jpegFlow?new DataView(event.data).getUint32(0):null;
         if(!timingEnabled)ack(seq);
-        latestJPEG={bytes:event.data.slice(header),timing:timingEnabled?readFrameTiming(event.data,base):null,seq};
+        latestJPEG={bytes:event.data.slice(header),timing:timingEnabled?readFrameTiming(event.data,base,timingEnabled):null,seq};
         if(decodeBusy)return;decodeBusy=true;
         try{while(latestJPEG&&t===version&&streamSocket===ws){
           const packet=latestJPEG;latestJPEG=null;
@@ -515,6 +559,24 @@ async function openStream(t,preferH264=true,attempt=0){
     ws.onerror=fallback;ws.onclose=fallback;
   }catch{fallback();}
 }
+function repairVideo(reason='stall'){
+  if(!gameActive()||!streamReady||Date.now()-lastVideoRepair<(reason==='stale'?10000:4500))return false;
+  lastVideoRepair=Date.now();videoRepairs++;
+  if($('videoSpeed').value==='auto')desiredQuality='low';
+  const t=version,prefer=streamMode.startsWith('H.264');closeStream();openStream(t,prefer);return true;
+}
+function watchdog(){
+  if(!gameActive())return;
+  const now=Date.now(),oldest=inputTimes.values().next().value;
+  if(controlReady&&oldest!==undefined&&clock()-oldest>Math.max(900,(controlLatency||150)*4)&&now-lastControlRepair>4000){
+    lastControlRepair=now;closeControls();openControls(version);sendInput(true,true);
+  }
+  if(streamReady&&now-streamStarted>2200){
+    if(now-Math.max(lastFrame,streamStarted)>1800)repairVideo('stall');
+    else if(staleSince&&clock()-staleSince>650)repairVideo('stale');
+  }
+}
+setInterval(watchdog,250);
 async function frameLoop(t){
   if(t!==version||!key||streamReady||streamMode!=='HTTP fallback')return;let delayed=false;
   try{const res=await api(endpoint('/frame'));if(t!==version||streamMode!=='HTTP fallback')return;
@@ -524,7 +586,7 @@ async function frameLoop(t){
 }
 async function poll(t){
   if(t!==version||!key)return;
-  try{const d=await (await api(endpoint('/status'))).json();if(t!==version)return;const s=d.stats||{},p=d.peer||{},capacity=d.capacity||2,connected=d.connected??(d.guest?2:1);
+  try{const d=await deadline(api(endpoint('/status')).then(r=>r.json()),4000,'Status timed out');if(t!==version)return;const s=d.stats||{},p=d.peer||{},capacity=d.capacity||2,connected=d.connected??(d.guest?2:1);
     const players=Array.isArray(d.players)?d.players:[{player:d.player,stats:s},{player:d.player===1?2:1,stats:p}];
     const bad=players.find(p=>p.stats?.event==='error');
     if(d.stopped||bad){end('Cloud emulator stopped: '+(bad?.stats?.message||'session ended'));return;}
@@ -536,7 +598,7 @@ async function poll(t){
     if(streamReady){streamControl({type:'ping',id:Math.round(performance.now())});if(lastVideoAck!==null)streamControl({type:'video_ack',seq:lastVideoAck});}
     const emulatorRates=players.map(p=>Number(p.stats?.fps)).filter(Number.isFinite);
     if(s.event==='stats'&&emulatorRates.length)adaptiveRate(displayFps,s.fps,Math.min(...emulatorRates));
-    $('stats').textContent='Your console: '+(s.fps??'—')+' FPS · Room slowest: '+(emulatorRates.length?Math.min(...emulatorRates):'—')+' FPS · Video: '+displayFps+' FPS ('+streamMode+(streamMode.startsWith('H.264')?', target '+streamTarget:'')+')'+(pingMs!==null?' · Ping: '+pingMs+' ms':'')+' · '+(controlReady?(controlLatency===null?'Controls connected':'Control RTT: '+controlLatency+' ms'):(streamReady?'Controls: video socket':'Controls: HTTP fallback'))+'\n'+players.map(p=>'P'+p.player+': '+(p.stats?.fps??'—')+' FPS').join(' · ')+ (roomMode==='wfc'?' · WFC connection status is shown in game.':' · DS packets sent / received: '+(s.sent??0)+' / '+(s.received??0))+(pressFrameMs!==null?'\nPress → frame: '+pressFrameMs+' ms · Core wait: '+coreWaitMs+' ms':'\nPress → frame: '+(backendBuild==='latency-v4'?'press a game button to measure':'waiting for latency update'))+(serverFrameMs!==null?' · Server video: '+serverFrameMs+' ms · Decode: '+decodeMs+' ms':'')+(lastFrame&&Date.now()-lastFrame>1500?'\nVideo delayed — check internet connection.':'');
+    $('stats').textContent='Your console: '+(s.fps??'—')+' FPS · Room slowest: '+(emulatorRates.length?Math.min(...emulatorRates):'—')+' FPS · Video: '+displayFps+' FPS ('+streamMode+(streamMode.startsWith('H.264')?', target '+streamTarget:'')+')'+(pingMs!==null?' · Ping: '+pingMs+' ms':'')+' · '+(controlReady?(controlLatency===null?'Controls connected':'Control RTT: '+controlLatency+' ms'):(streamReady?'Controls: video socket':'Controls: HTTP fallback'))+'\n'+players.map(p=>'P'+p.player+': '+(p.stats?.fps??'—')+' FPS').join(' · ')+ (roomMode==='wfc'?' · WFC connection status is shown in game.':' · DS packets sent / received: '+(s.sent??0)+' / '+(s.received??0))+(pressFrameMs!==null?'\nPress → frame: '+pressFrameMs+' ms · Core wait: '+coreWaitMs+' ms':'\nPress → frame: '+(['latency-v4','stable-v5'].includes(backendBuild)?'press a game button to measure':'waiting for latency update'))+(serverFrameMs!==null?' · Server video: '+serverFrameMs+' ms · Decode: '+decodeMs+' ms':'')+(liveBehind!==null?' · Extra video delay: '+liveBehind+' ms':'')+(streamQuality?' · Quality: '+streamQuality:'')+(videoRepairs?' · Video refreshed: '+videoRepairs:'')+(lastFrame&&Date.now()-lastFrame>1500?'\nVideo delayed — reconnecting automatically.':'');
   }catch(e){if(t!==version)return;if(e.status===404||e.status===403){end('Room expired or cloud restarted.');return;}status('Cloud connection interrupted. Retrying…');}
   if(t===version)setTimeout(()=>poll(t),1000);
 }
@@ -632,7 +694,7 @@ function refreshKeyboard(){let m=0;for(const k of keysDown)m|=1<<kb[k];if(m!==ke
 window.addEventListener('keydown',e=>{if(!gameActive()||!(e.code in kb)||e.target?.matches?.('input,select,textarea'))return;e.preventDefault();if(e.repeat)return;keysDown.add(e.code);refreshKeyboard();});
 window.addEventListener('keyup',e=>{if(e.code in kb){keysDown.delete(e.code);refreshKeyboard();if(gameActive()&&!e.target?.matches?.('input,select,textarea'))e.preventDefault();}});
 const buttons=[...document.querySelectorAll('[data-bit]')];
-function highlightButtons(){const mask=controlsMask();for(const b of buttons)b.classList.toggle('active',!!(mask&(1<<+b.dataset.bit)));}
+function highlightButtons(){if(controllerPresent)return;const mask=controlsMask();for(const b of buttons)b.classList.toggle('active',!!(mask&(1<<+b.dataset.bit)));}
 const HIT_SLOP=11;
 function maskAt(group,px,py,initial=null){
   if(!group)return 0;
@@ -738,33 +800,45 @@ if('PointerEvent' in window){
   for(const n of ['pointerup','pointercancel','lostpointercapture'])window.addEventListener(n,e=>{if(!(nativeTouch&&e.pointerType==='touch'))releaseContact(pointerId(e));},true);
   window.addEventListener('pointerout',e=>{if(e.pointerType==='mouse'&&!e.relatedTarget&&e.buttons===0)releaseContact(pointerId(e));},true);
 }
-window.addEventListener('orientationchange',releaseTouches);
+window.addEventListener('orientationchange',()=>{releaseTouches();refreshRotation();});
 stage.addEventListener('contextmenu',e=>e.preventDefault());
 function allReleased(){resetControls();changed(true);}
 window.addEventListener('blur',()=>{focusActive=false;allReleased();});window.addEventListener('focus',()=>{focusActive=true;});
 window.addEventListener('pagehide',()=>{allReleased();closeAudio();});
-document.addEventListener('visibilitychange',()=>{if(document.hidden){allReleased();closeAudio();}else{focusActive=true;void unlockAudio();}});
+document.addEventListener('visibilitychange',()=>{if(document.hidden){allReleased();closeAudio();}else{focusActive=true;refreshRotation();void unlockAudio();if(streamReady)repairVideo();}});
 function updateController(present){
   if(present===controllerPresent)return;
   controllerPresent=present;releaseTouches();
   if(present){autoImmersive=!immersive;if(autoImmersive)enterFullscreen(false);else applyLayout();}
   else{pad=0;changed(true);highlightButtons();if(autoImmersive)exitFullscreen();else applyLayout();}
 }
+const xboxMap={0:0,1:8,2:1,3:9,4:10,5:11,6:10,7:11,8:2,9:3,12:4,13:5,14:6,15:7};
+function gamepadMask(g,previous=0){
+  let m=0;
+  for(const [b,bit] of Object.entries(xboxMap)){
+    const p=g.buttons[b];if(!p)continue;
+    // Analog LT/RT: hysteresis prevents flickering when held near threshold.
+    if(p.pressed||((+b===6||+b===7)&&p.value>((previous&(1<<bit)) ? .14 : .24)))m|=1<<bit;
+  }
+  const ax=g.axes[0]||0,ay=g.axes[1]||0;
+  if(ax<-.42)m|=1<<6;if(ax>.42)m|=1<<7;if(ay<-.42)m|=1<<4;if(ay>.42)m|=1<<5;
+  return m;
+}
 function gamepad(){
+  if(!role||busy||$('play').hidden)return;
   let m=0,g=null;
   try{g=[...(navigator.getGamepads?.()||[])].find(p=>p?.connected&&p.mapping==='standard')||null;}catch{}
   const active=gameActive(),automatic=$('controllerMode').value==='auto';
   updateController(!!g&&active&&automatic);
   if(g&&active&&focusActive){
-    // Match physical positions, not the reversed Nintendo/Xbox button labels.
-    const map={0:0,1:8,2:1,3:9,4:10,5:11,8:2,9:3,12:4,13:5,14:6,15:7};
-    for(const [b,bit] of Object.entries(map))if(g.buttons[b]?.pressed)m|=1<<bit;
-    if(g.axes[0]<-.42)m|=1<<6;if(g.axes[0]>.42)m|=1<<7;if(g.axes[1]<-.42)m|=1<<4;if(g.axes[1]>.42)m|=1<<5;
+    // Xbox A/B/X/Y map to DS B/A/Y/X. Triggers and bumpers both map to L/R.
+    m=gamepadMask(g,pad);
   }
   if(m!==pad){pad=m;changed(true);highlightButtons();}
-  requestAnimationFrame(gamepad);
 }
-requestAnimationFrame(gamepad);
+// Poll independently of canvas rendering; a slow video paint must not postpone controller sampling.
+setInterval(gamepad,8);
+window.addEventListener('gamepadconnected',gamepad);window.addEventListener('gamepaddisconnected',gamepad);
 // Send edges immediately, refresh held input to satisfy the server watchdog,
 // but avoid flooding the low-latency channel with repeated neutral snapshots.
 setInterval(()=>{const elapsed=performance.now()-lastInputAt;if(dirty)sendInput(false,urgentDirty);else if(elapsed>((controlsMask()||touch)?55:500))sendInput(true);},20);

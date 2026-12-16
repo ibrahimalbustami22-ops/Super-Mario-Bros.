@@ -2,7 +2,7 @@
 """DS Library local multiplayer host. Independent libretro cores, loopback packet link.
 No ROMs or emulator binaries are bundled. Experimental native frontend; not certified for any game.
 """
-import argparse, ctypes as C, hashlib, io, json, mmap, multiprocessing as mp, os, platform, queue, secrets, shutil, socket, sys, time, urllib.request, zipfile, threading, signal
+import argparse, ctypes as C, struct, hashlib, io, json, mmap, multiprocessing as mp, os, platform, queue, secrets, shutil, socket, sys, time, urllib.request, zipfile, threading, signal
 from pathlib import Path
 from collections import deque
 from fractions import Fraction
@@ -45,6 +45,43 @@ class LatestFrameMailbox:
         finally:self.lock.release()
     def close(self):pass
     def cancel_join_thread(self):pass
+
+class AudioRing:
+    """Bounded shared stereo signed-16 PCM ring. Readers never block emulator work."""
+    def __init__(self,ctx,capacity=8192):
+        self.capacity=capacity
+        self.buffer=ctx.RawArray(C.c_ubyte,capacity*4)
+        self.meta=ctx.RawArray('q',2) # cumulative stereo frames, core sample rate
+        self.lock=ctx.Lock()
+        self.active=ctx.RawValue('i',0)
+    def write(self,data,rate):
+        frames=len(data)//4
+        if not frames or not 8000<=rate<=96000 or not self.lock.acquire(False):return
+        try:
+            end=self.meta[0]+frames
+            count=min(frames,self.capacity)
+            data=data[-count*4:]
+            start=(end-count)%self.capacity
+            first=min(count,self.capacity-start)
+            base=C.addressof(self.buffer)
+            C.memmove(base+start*4,data,first*4)
+            if first<count:C.memmove(base,data[first*4:],(count-first)*4)
+            self.meta[:]=[end,rate]
+        finally:self.lock.release()
+    def read_latest(self,cursor):
+        # Retain at most ~45ms; after network congestion resume near the live edge.
+        if not self.lock.acquire(False):return None
+        try:
+            end,rate=self.meta[:]
+            if not rate or end<=cursor:return None
+            start=max(cursor,end-min(self.capacity,max(1,rate*45//1000)))
+            count=end-start
+            offset=start%self.capacity;first=min(count,self.capacity-offset)
+            base=C.addressof(self.buffer)
+            payload=C.string_at(base+offset*4,first*4)
+            if first<count:payload+=C.string_at(base,(count-first)*4)
+            return start,end,rate,payload
+        finally:self.lock.release()
 
 # libretro public ABI (libretro-common/include/libretro.h)
 ENV=C.CFUNCTYPE(C.c_bool,C.c_uint,C.c_void_p)
@@ -111,7 +148,8 @@ def download_core():
     return out
 
 class Core:
-    def __init__(self,core,rom,pid,net_port,peer_port,state,frame_q,report_q,session_dir,video_mode=None,download_play=False,wfc=False):
+    def __init__(self,core,rom,pid,net_port,peer_port,state,frame_q,report_q,session_dir,video_mode=None,download_play=False,wfc=False,audio_ring=None):
+        self.audio_ring=audio_ring;self.audio_buffer=bytearray();self.audio_rate=32768
         self.video_mode=video_mode;self.cached_input=(0,0,0,0);self.wfc=wfc
         if download_play and wfc:raise ValueError("Download Play and WFC cannot be combined")
         self.pid=pid; self.state=state; self.frame_q=frame_q; self.report_q=report_q; self.net=None;self.frame_time=None; self.pixel=0;self.last_frame=0.;self.frame_count=0;self.tx=0;self.rx=0;self.drop=0;self.active=False;self.fatal='';self.last_report=0.;self.options={};self.refs=[];self.running=True;self.loaded=False;self.ready=False
@@ -157,6 +195,7 @@ class Core:
             mode=self.options.get(b'melonds_network_mode');dns=self.options.get(b'melonds_firmware_wfc_dns')
             raise RuntimeError(f'The loaded melonDS DS core is missing required WFC settings (network={mode!r}, DNS={dns!r}).')
         av=AV();self.lib.retro_get_system_av_info(C.byref(av));self.fps=av.timing.fps if 20<=av.timing.fps<=120 else 59.8261
+        self.audio_rate=round(av.timing.sample_rate) if 8000<=av.timing.sample_rate<=96000 else 32768
         self.savefile=self.dir/'battery.srm';self.load_battery()
         self.report('ready',core=(sysinfo.library_name or b'').decode(errors='replace'),version=(sysinfo.library_version or b'').decode(errors='replace'),fps=self.fps)
     def configure_abi(self):
@@ -164,7 +203,7 @@ class Core:
         signatures={'retro_set_environment':(None,[ENV]),'retro_set_video_refresh':(None,[VIDEO]),'retro_set_audio_sample':(None,[AUDIO]),'retro_set_audio_sample_batch':(None,[BATCH]),'retro_set_input_poll':(None,[POLL]),'retro_set_input_state':(None,[INPUT]),'retro_init':(None,[]),'retro_deinit':(None,[]),'retro_run':(None,[]),'retro_load_game':(C.c_bool,[C.POINTER(Game)]),'retro_unload_game':(None,[]),'retro_get_system_info':(None,[C.POINTER(System)]),'retro_get_system_av_info':(None,[C.POINTER(AV)]),'retro_set_controller_port_device':(None,[C.c_uint,C.c_uint]),'retro_get_memory_data':(C.c_void_p,[C.c_uint]),'retro_get_memory_size':(C.c_size_t,[C.c_uint])}
         for key,(ret,args) in signatures.items(): f=getattr(l,key);f.restype=ret;f.argtypes=args
     def attach_callbacks(self):
-        self.env_cb=ENV(self.environment);self.video_cb=VIDEO(self.video);self.audio_cb=AUDIO(lambda l,r:None);self.batch_cb=BATCH(lambda p,n:n);self.poll_cb=POLL(lambda:None);self.input_cb=INPUT(self.input);self.send_cb=SEND(self.send);self.receive_cb=POLL(self.receive)
+        self.env_cb=ENV(self.environment);self.video_cb=VIDEO(self.video);self.audio_cb=AUDIO(self.audio_sample);self.batch_cb=BATCH(self.audio_batch);self.poll_cb=POLL(lambda:None);self.input_cb=INPUT(self.input);self.send_cb=SEND(self.send);self.receive_cb=POLL(self.receive)
         l=self.lib;l.retro_set_environment(self.env_cb);l.retro_set_video_refresh(self.video_cb);l.retro_set_audio_sample(self.audio_cb);l.retro_set_audio_sample_batch(self.batch_cb);l.retro_set_input_poll(self.poll_cb);l.retro_set_input_state(self.input_cb)
     def register(self,opts):
         if not opts: return
@@ -216,8 +255,15 @@ class Core:
             self.fatal='Environment callback: '+str(e);return False
     def refresh_input(self):
         # Read once per emulated frame, not once per button queried by the core.
-        with self.state.get_lock():mask,x,y,t,stamp=self.state[:]
-        if time.monotonic()*1000-stamp>350:mask=0;t=0
+        with self.state.get_lock():
+            mask,x,y,t,stamp=self.state[:5]
+            # Latch fast taps until the next emulated frame, then consume exactly once.
+            if len(self.state)>=9:
+                pressed,tapped,tx,ty=self.state[5:9]
+                self.state[5:9]=[0,0,0,0]
+                mask|=pressed
+                if tapped and not t:x,y,t=tx,ty,1
+        if time.monotonic()*1000-stamp>300:mask=0;t=0
         self.cached_input=(mask,x,y,t)
     def input(self,port,device,index,id):
         if port!=0:return 0
@@ -232,6 +278,17 @@ class Core:
             if id==2:return int(bool(t))
             if id==3:return 1 if t else 0
         return 0
+    def audio_sample(self,left,right):
+        if self.audio_ring is not None and self.audio_ring.active.value and len(self.audio_buffer)<32768:
+            self.audio_buffer.extend(struct.pack('<hh',left,right))
+    def audio_batch(self,data,frames):
+        if self.audio_ring is not None and self.audio_ring.active.value and data and 0<frames<=8192 and len(self.audio_buffer)+frames*4<=32768:
+            self.audio_buffer.extend(C.string_at(data,frames*4))
+        return frames
+    def flush_audio(self):
+        if self.audio_buffer:
+            if self.audio_ring is not None and self.audio_ring.active.value:self.audio_ring.write(bytes(self.audio_buffer),self.audio_rate)
+            self.audio_buffer.clear()
     def video(self,data,w,h,pitch):
         if not data or not w or not h or w>1024 or h>1024:return
         now=time.monotonic()
@@ -297,7 +354,7 @@ class Core:
                 self.receive()
                 if self.net.poll:self.net.poll()
             if self.frame_time and self.frame_time.callback:self.frame_time.callback(round(1_000_000/self.fps))
-            self.refresh_input();self.lib.retro_run();frames+=1
+            self.refresh_input();self.lib.retro_run();self.flush_audio();frames+=1
             if self.fatal:raise RuntimeError(self.fatal)
             now=time.perf_counter()
             if now-last_report>=1.0:
@@ -320,14 +377,14 @@ class Core:
         if self.rom_mapping is not None:
             self.game_data=None;self.rom_mapping.close();self.rom_mapping=None
 
-def worker(core,rom,pid,port,other,state,frames,reports,folder,barrier,stop,video_mode=None,download_play=False,wfc=False):
+def worker(core,rom,pid,port,other,state,frames,reports,folder,barrier,stop,video_mode=None,download_play=False,wfc=False,audio_ring=None):
     obj=None
     try:
         if wfc:
             # Never enable external networking without the dedicated preload guard.
             if C.CDLL(None).ds_wfc_guard_active()!=1:raise RuntimeError("WFC egress guard inactive")
             os.environ.pop("WFC_ACCESS_CODE",None)
-        obj=Core(core,rom,pid,port,other,state,frames,reports,folder,video_mode,download_play,wfc);obj.run(barrier,stop)
+        obj=Core(core,rom,pid,port,other,state,frames,reports,folder,video_mode,download_play,wfc,audio_ring);obj.run(barrier,stop)
     except BaseException as e:
         try:reports.put(dict(player=pid+1,event='error',message=str(e)),timeout=1)
         except Exception:pass
@@ -357,8 +414,8 @@ class H264Encoder:
         self.av=av;self.index=0
         self.codec=av.CodecContext.create('libx264','w')
         c=self.codec;c.width=256;c.height=384;c.pix_fmt='yuv420p';c.time_base=Fraction(1,60)
-        c.framerate=Fraction(60,1);c.gop_size=24;c.max_b_frames=0;c.thread_count=1
-        maxrate=1600 if players>=4 else 2000;crf='19' if players>=4 else '18'
+        c.framerate=Fraction(60,1);c.gop_size=15;c.max_b_frames=0;c.thread_count=1
+        maxrate=1300 if players>=4 else 1700;crf='21' if players>=4 else '19'
         # Quality-driven rate control; retain fast one-thread encoding and no B-frame or lookahead delay.
         c.options={'preset':'ultrafast','tune':'zerolatency','profile':'baseline','level':'3.1','forced-idr':'1','crf':crf,'x264-params':f'repeat-headers=1:annexb=1:scenecut=0:open-gop=0:vbv-maxrate={maxrate}:vbv-bufsize={maxrate//10}'}
         c.open()
@@ -426,7 +483,7 @@ class Room:
                     with self.cv:
                         if self.stream_epoch[i]!=epoch or self.modes[i]!=1:continue
                         for key,data in packets:
-                            self.h264_seq[i]+=1;self.h264_packets[i].append((self.h264_seq[i],key,data))
+                            self.h264_seq[i]+=1;self.h264_packets[i].append((self.h264_seq[i],key,data,time.monotonic()))
                         self.cv.notify_all()
                 else:
                     encoder=None

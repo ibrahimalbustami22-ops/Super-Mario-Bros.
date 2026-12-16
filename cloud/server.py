@@ -1,11 +1,11 @@
 """Cloud-hosted DS Library multiplayer. No ROMs bundled; private ephemeral sessions."""
-import asyncio, hmac, json, math, multiprocessing as mp, os, queue, re, secrets, shutil, tempfile, threading, time
+import asyncio, hmac, json, struct, math, multiprocessing as mp, os, queue, re, secrets, shutil, tempfile, threading, time
 from contextlib import asynccontextmanager
 from collections import deque
 from pathlib import Path
 from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from native_host import Room, worker, free_ports, LatestFrameMailbox, DS_SYSTEM_FILES
+from native_host import Room, worker, free_ports, LatestFrameMailbox, AudioRing, DS_SYSTEM_FILES
 
 PROJECT=os.getenv("FIREBASE_PROJECT_ID","nintendo-ds-online")
 ORIGIN=os.getenv("APP_ORIGIN","https://ibrahimalbustami22-ops.github.io")
@@ -85,7 +85,7 @@ class Session:
         self.invite=secrets.token_urlsafe(24);self.keys=[secrets.token_urlsafe(32) for _ in range(count)]
         self.size=size;self.received=0;self.mode=mode
         self.directory=Path(tempfile.mkdtemp(prefix="ds-room-"));self.rom=self.directory/"game.nds";self.rom.touch()
-        self.created=time.monotonic();self.seen=[self.created]+[None]*(count-1);self.last_frame=[0.]*count;self.last_input=[0.]*count;self.last_input_seq=[-1]*count;self.control_epoch=[0]*count
+        self.created=time.monotonic();self.seen=[self.created]+[None]*(count-1);self.last_frame=[0.]*count;self.last_input=[0.]*count;self.last_input_seq=[-1]*count;self.control_epoch=[0]*count;self.audio_epoch=[0]*count;self.audio_rings=[]
         self.room=None;self.processes=[];self.stop_event=None;self.mutex=threading.RLock();self.closed=False
     def validate_system_files(self):
         if self.mode=="download" and any(not (self.directory/"system"/name).is_file() or (self.directory/"system"/name).stat().st_size not in sizes for name,sizes in DS_SYSTEM_FILES.items()):raise HTTPException(409,"Download Play requires all three DS system files")
@@ -95,13 +95,14 @@ class Session:
         self.validate_system_files()
         if self.mode=="wfc" and not wfc_ready():raise HTTPException(503,"WFC is disabled on this server")
         if not CORE.is_file():raise HTTPException(503,"Native emulator is not installed")
-        self.stop_event=CTX.Event();states=[CTX.Array("q",[0,0,0,0,0],lock=True) for _ in range(self.count)]
+        self.stop_event=CTX.Event();states=[CTX.Array("q",[0]*9,lock=True) for _ in range(self.count)]
         frames=[LatestFrameMailbox(CTX) for _ in range(self.count)];reports=CTX.Queue(100);self.barrier=barrier=CTX.Barrier(self.count);ports=tuple(free_ports(self.count))
         self.video_modes=[CTX.Value('i',-1) for _ in range(self.count)]
         self.room=Room(states,frames,reports,self.stop_event,self.video_modes,idle_video=True)
+        self.audio_rings=[AudioRing(CTX) for _ in range(self.count)]
         try:
             for i in range(self.count):
-                p=CTX.Process(target=worker,args=(str(CORE),str(self.rom),i,ports[i],ports,states[i],frames[i],reports,str(self.directory),barrier,self.stop_event,self.video_modes[i],self.mode=="download",self.mode=="wfc"))
+                p=CTX.Process(target=worker,args=(str(CORE),str(self.rom),i,ports[i],ports,states[i],frames[i],reports,str(self.directory),barrier,self.stop_event,self.video_modes[i],self.mode=="download",self.mode=="wfc",self.audio_rings[i]))
                 spawn_worker(p,self.mode=="wfc");self.processes.append(p)
         except BaseException:
             self.stop_event.set();raise
@@ -109,10 +110,11 @@ class Session:
         # Guests occupy independent seats. Invalidate only that seat's key, video, and inputs.
         if not 1<=i<self.count:return
         self.players[i]=None;self.seen[i]=None;self.keys[i]=secrets.token_urlsafe(32)
-        self.last_frame[i]=0.;self.last_input[i]=0.;self.last_input_seq[i]=-1;self.control_epoch[i]+=1
+        self.last_frame[i]=0.;self.last_input[i]=0.;self.last_input_seq[i]=-1;self.control_epoch[i]+=1;self.audio_epoch[i]+=1
+        if self.audio_rings:self.audio_rings[i].active.value=0
         if self.room:
             self.room.select_stream(i,-1)
-            with self.room.states[i].get_lock():self.room.states[i][:]=[0,0,0,0,0]
+            with self.room.states[i].get_lock():self.room.states[i][:]=[0]*len(self.room.states[i])
     def terminate(self):
         with self.mutex:
             self.closed=True
@@ -194,7 +196,7 @@ async def privacy(req,call_next):
 
 @app.get("/")
 def health():
-    return {"service":"DS Library cloud multiplayer","coreReady":CORE.is_file(),"maxPlayers":min(4,MAX_CONSOLES),"wfcReady":wfc_ready(),"wfcProvider":"Kaeru WFC"}
+    return {"service":"DS Library cloud multiplayer","coreReady":CORE.is_file(),"maxPlayers":min(4,MAX_CONSOLES),"wfcReady":wfc_ready(),"wfcProvider":"Kaeru WFC","build":"touch-audio-v3","audio":True,"inputProtocol":3}
 
 async def bounded_body(req,limit):
     raw=bytearray()
@@ -317,7 +319,15 @@ def apply_input(s,i,d,token):
             state=s.room.states[i];values=[mask,x,y,int(touch)]
             # Never discard a quick release or other changed button state.
             if now-s.last_input[i]<.008 and list(state[:4])==values:return True
-            s.last_input[i]=now;state[:]=values+[int(now*1000)]
+            s.last_input[i]=now
+            if len(state)>=9:
+                # Preserve new button and stylus-down edges until the core reads them.
+                # Release is still the current state; the latch survives only one frame.
+                if now*1000-state[4]>300:state[5:9]=[0,0,0,0];old_mask=old_touch=0
+                else:old_mask,old_touch=state[0],state[3]
+                state[5]|=mask&~old_mask
+                if touch and not old_touch:state[6:9]=[1,x,y]
+            state[:5]=values+[int(now*1000)]
         return True
 
 @app.post("/api/rooms/{code}/input")
@@ -332,7 +342,7 @@ async def controls(ws:WebSocket,code:str):
     if ws.headers.get("origin")!=ORIGIN:
         await ws.close(code=1008);return
     await ws.accept()
-    sess=None;i=None;token=None;epoch=None;last_seq=None
+    sess=None;i=None;token=None;epoch=None;last_seq=None;ack_task=None
     try:
         raw=await asyncio.wait_for(ws.receive_text(),timeout=5)
         if len(raw)>256:raise ValueError("Authentication message too large")
@@ -343,8 +353,15 @@ async def controls(ws:WebSocket,code:str):
         with sess.mutex:
             sess.control_epoch[i]+=1;epoch=sess.control_epoch[i]
         await ws.send_json({"ready":True})
+        ack_event=asyncio.Event()
+        async def send_acks():
+            while True:
+                await ack_event.wait();ack_event.clear()
+                await asyncio.wait_for(ws.send_json({"ack":last_seq}),timeout=2)
+        ack_task=asyncio.create_task(send_acks())
         window_start=time.monotonic();messages=0
         while True:
+            if ack_task.done():ack_task.result();break
             raw=await asyncio.wait_for(ws.receive_text(),timeout=15)
             if len(raw)>512:raise ValueError("Input message too large")
             now=time.monotonic()
@@ -356,15 +373,17 @@ async def controls(ws:WebSocket,code:str):
             if session.stop_event.is_set() or session.control_epoch[index]!=epoch:break
             if apply_input(session,index,d,token) and d.get("seq") is not None:
                 last_seq=d["seq"]
-                await asyncio.wait_for(ws.send_json({"ack":last_seq}),timeout=2)
+                ack_event.set()
     except (WebSocketDisconnect,HTTPException,ValueError,TypeError,KeyError,RuntimeError,asyncio.TimeoutError):
         pass
     finally:
+        if ack_task is not None:
+            ack_task.cancel();await asyncio.gather(ack_task,return_exceptions=True)
         # A dead controller must not keep a button held. Never clear newer fallback/reconnected inputs.
         if sess is not None and epoch is not None and last_seq is not None:
             with sess.mutex:
                 if not sess.closed and equal(token,sess.keys[i]) and sess.control_epoch[i]==epoch and sess.last_input_seq[i]==last_seq:
-                    with sess.room.states[i].get_lock():sess.room.states[i][:]=[0,0,0,0,0]
+                    with sess.room.states[i].get_lock():sess.room.states[i][:]=[0]*len(sess.room.states[i])
         try:await ws.close()
         except (RuntimeError,WebSocketDisconnect):pass
 
@@ -387,15 +406,17 @@ async def stream(ws:WebSocket,code:str):
         want_h264=requested=="h264" and stream_room.video_modes is not None
         epoch=stream_room.select_stream(i,int(want_h264))
         flow=want_h264 and data.get("flow")==1
-        in_flight=deque();credit=8;rtt_samples=deque(maxlen=120)
+        jpeg_flow=data.get("fresh")==1
+        in_flight=deque();credit=4;rtt_samples=deque(maxlen=120)
         if requested is None:await ws.send_json({"ready":True})
-        else:await ws.send_json({"ready":True,"codec":"h264" if want_h264 else "jpeg",**({"flow":1} if flow else {})})
+        else:await ws.send_json({"ready":True,"codec":"h264" if want_h264 else "jpeg",**({"flow":1} if flow else {}),**({"jpegFlow":1} if not want_h264 and jpeg_flow else {})})
         send_lock=asyncio.Lock()
         async def send_json_safe(msg):
             async with send_lock:await asyncio.wait_for(ws.send_json(msg),timeout=2)
         async def send_bytes_safe(data):
             async with send_lock:await asyncio.wait_for(ws.send_bytes(data),timeout=2)
         async def send_frames():
+            nonlocal credit
             last=-1;last_seq=-1;waiting=True;fast=want_h264;last_key_request=0.
             while True:
                 with sess.mutex:
@@ -406,27 +427,36 @@ async def stream(ws:WebSocket,code:str):
                     if mode==1:packets=[p for p in stream_room.h264_packets[i] if p[0]>last_seq]
                     else:version,img=stream_room.versions[i],stream_room.images[i]
                 if fast and mode!=1:
-                    fast=False;await send_json_safe({"codec":"jpeg"})
+                    fast=False;in_flight.clear();rtt_samples.clear();credit=3
+                    await send_json_safe({"codec":"jpeg",**({"jpegFlow":1} if jpeg_flow else {})})
                 if mode==1:
                     if flow and len(in_flight)>=credit:
                         await asyncio.sleep(.004);continue
                     if packets:
                         if last_seq>=0 and packets[0][0]!=last_seq+1:waiting=True
-                        if len(packets)>(4 if flow else 6):waiting=True
+                        if len(packets)>(3 if flow else 5) or (flow and len(packets)>1 and time.monotonic()-packets[0][3]>.075):waiting=True
                         if waiting:
                             keys=[k for k,p in enumerate(packets) if p[1]]
-                            if keys and (not flow or len(packets)-keys[-1]<=4):packets=packets[keys[-1]:];waiting=False
+                            if keys and (not flow or len(packets)-keys[-1]<=3):packets=packets[keys[-1]:];waiting=False
                             else:
                                 if time.monotonic()-last_key_request>.2:stream_room.request_keyframe(i,epoch);last_key_request=time.monotonic()
                                 last_seq=packets[-1][0];packets=[]
-                        for seq,key,packet in packets:
+                        for seq,key,packet,encoded_at in packets:
                             if flow and len(in_flight)>=credit:break
+                            if flow and time.monotonic()-encoded_at>.12:
+                                waiting=True;last_seq=seq;break
                             if flow:in_flight.append((seq,time.monotonic()))
                             payload=bytes([int(key)])+(seq.to_bytes(4,"big") if flow else b"")+packet
                             await send_bytes_safe(payload)
                             last_seq=seq
                 elif img and version!=last:
-                    await send_bytes_safe(img);last=version
+                    if jpeg_flow:
+                        if len(in_flight)>=credit:
+                            await asyncio.sleep(.008);continue
+                        in_flight.append((version,time.monotonic()))
+                        await send_bytes_safe(version.to_bytes(4,"big")+img)
+                    else:await send_bytes_safe(img)
+                    last=version
                 await asyncio.sleep(.005 if mode==1 else .012)
         async def receive_inputs():
             nonlocal credit
@@ -440,7 +470,7 @@ async def stream(ws:WebSocket,code:str):
                 if messages>240:raise ValueError('Input message rate too high')
                 data=json.loads(raw);session,index=player_token(code,token)
                 kind=data.get('type') if isinstance(data,dict) else None
-                if kind=='video_ack' and flow:
+                if kind=='video_ack' and (flow or jpeg_flow):
                     ack=data.get('seq')
                     if type(ack) is int and in_flight and in_flight[0][0]<=ack<=in_flight[-1][0]:
                         sample=None
@@ -449,7 +479,8 @@ async def stream(ws:WebSocket,code:str):
                         if sample is not None:
                             rtt_samples.append(sample)
                             # Don't enlarge the window because of congestion-induced latency.
-                            credit=max(4,min(14,math.ceil(min(rtt_samples)*60)+3))
+                            rate=60 if stream_room.modes[i]==1 and stream_room.video_modes[i].value==1 else 30
+                            credit=max(3,min(10 if rate==60 else 6,math.ceil(min(rtt_samples)*rate)+1))
                 elif kind=='ping':
                     ident=data.get('id')
                     if type(ident) is int and 0<=ident<=2**53 and now-last_ping>=.2:
@@ -471,6 +502,64 @@ async def stream(ws:WebSocket,code:str):
         for task in tasks:task.cancel()
         if tasks:await asyncio.gather(*tasks,return_exceptions=True)
         if stream_room is not None and epoch is not None:stream_room.select_stream(stream_i,-1,expected=epoch)
+        try:await ws.close()
+        except (RuntimeError,WebSocketDisconnect):pass
+
+def encode_audio(rate,start,pcm,compressed):
+    if not compressed:return struct.pack(">II",rate,start&0xffffffff)+pcm
+    # Stateless IMA ADPCM packets (4 bits/channel/sample), so dropped packets don't
+    # corrupt later audio. Python 3.12 provides the fast C audioop implementation.
+    import audioop
+    count=len(pcm)//4
+    left=audioop.tomono(pcm,2,1,0);right=audioop.tomono(pcm,2,0,1)
+    initial_l=struct.unpack_from("<h",left)[0];initial_r=struct.unpack_from("<h",right)[0]
+    index=32
+    if count%2:left+=left[-2:];right+=right[-2:]
+    l,_=audioop.lin2adpcm(left,2,(initial_l,index));r,_=audioop.lin2adpcm(right,2,(initial_r,index))
+    return struct.pack(">IIHhBhB",rate,start&0xffffffff,count,initial_l,index,initial_r,index)+l+r
+
+@app.websocket("/api/rooms/{code}/audio")
+async def audio(ws:WebSocket,code:str):
+    if ws.headers.get("origin")!=ORIGIN:
+        await ws.close(code=1008);return
+    await ws.accept()
+    sess=None;i=None;epoch=None;ring=None;token=None;watch=None
+    try:
+        raw=await asyncio.wait_for(ws.receive_text(),timeout=5)
+        if len(raw)>256:raise ValueError("Authentication message too large")
+        data=json.loads(raw);token=data.get("key") if isinstance(data,dict) else None
+        if not isinstance(token,str) or len(token)>128:raise ValueError("Invalid key")
+        sess,i=player_token(code,token)
+        with sess.mutex:
+            if not sess.room or not sess.audio_rings:raise ValueError("Game not started")
+            sess.audio_epoch[i]+=1;epoch=sess.audio_epoch[i]
+            ring=sess.audio_rings[i];ring.active.value=1
+            # No stale samples from an earlier player or previous mute session.
+            with ring.lock:cursor=ring.meta[0]
+        compressed=data.get("codec")=="adpcm"
+        if compressed:
+            try:import audioop
+            except ImportError:compressed=False
+        await ws.send_json({"ready":True,"format":"ima-adpcm-stereo" if compressed else "s16le-stereo"})
+        # Receive disconnects even while the game is silent; no client messages required.
+        async def disconnected():
+            await ws.receive() # Any client message after authentication ends this one-way stream.
+        watch=asyncio.create_task(disconnected())
+        while not watch.done():
+            with sess.mutex:
+                if sess.closed or sess.audio_epoch[i]!=epoch or not equal(token,sess.keys[i]) or sess.stop_event.is_set():break
+            result=ring.read_latest(cursor)
+            if result:
+                start,cursor,rate,pcm=result
+                await asyncio.wait_for(ws.send_bytes(encode_audio(rate,start,pcm,compressed)),timeout=.35)
+            await asyncio.sleep(.008)
+    except (WebSocketDisconnect,HTTPException,ValueError,TypeError,KeyError,RuntimeError,asyncio.TimeoutError):pass
+    finally:
+        if watch is not None:
+            watch.cancel();await asyncio.gather(watch,return_exceptions=True)
+        if sess is not None and ring is not None:
+            with sess.mutex:
+                if sess.audio_epoch[i]==epoch:ring.active.value=0
         try:await ws.close()
         except (RuntimeError,WebSocketDisconnect):pass
 

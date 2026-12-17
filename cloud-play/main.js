@@ -28,7 +28,7 @@ let keyboard=0,pad=0,pointers=new Map(),touchId=null,x=0,y=0,touch=false;
 let streamSocket=null,streamDecoder=null,streamReady=false,streamMode='connecting',streamFrames=0,streamSample=0;
 let pendingDisplay=null,displayRAF=0,streamTarget=60,pendingRate=0,rateSentAt=0,streamStarted=0,pingMs=null,videoAverage=null,minimumPing=null,slowSamples=0,goodSamples=0,retried60=false,lastKeyRequest=0,lastRateChange=0,lastVideoAck=null;
 let backendReady=null,backendBuild='';
-let streamGeneration=0,desiredRate=60,desiredQuality='high',streamQuality=null,qualitySupported=false,qualityPending=null,qualitySentAt=0,qualityChangedAt=0,liveBaseline=null,liveBehind=null,staleSince=0,lastVideoRepair=0,videoRepairs=0,lastControlRepair=0;
+let pacedStream=false,streamGeneration=0,desiredRate=60,desiredQuality='balanced',streamQuality=null,qualitySupported=false,qualityPending=null,qualitySentAt=0,qualityChangedAt=0,liveBaseline=null,liveBehind=null,staleSince=0,lastVideoRepair=0,videoRepairs=0,lastControlRepair=0;
 const clock=()=>performance.now();
 async function checkBackend(){
   if(!cloudReady)return;
@@ -36,9 +36,9 @@ async function checkBackend(){
     const r=await deadline(fetch(cloud+'/',{cache:'no-store',referrerPolicy:'no-referrer'}),5000,'Server check timed out');
     if(!r.ok)return;
     const d=await r.json();backendBuild=typeof d.build==='string'?d.build:'';backendReady=d.audio===true&&d.inputProtocol>=3;
-    const msg=$('serverBuild');msg.hidden=backendReady&&d.videoQualityVersion===2;
+    const msg=$('serverBuild');msg.hidden=backendReady&&d.pacedVideo===1;
     if(!backendReady)msg.textContent='Cloud server update required. Upload both Python files to GitHub’s cloud folder and wait for Railway. The old server has no audio and misses quick taps.';
-    else if(d.videoQualityVersion!==2)msg.textContent='Sharp video server update is not deployed yet. The game can still play, but video may look compressed.';
+    else if(d.pacedVideo!==1)msg.textContent='Smooth racing server update is not deployed yet. Upload the two Python files to the cloud folder and wait for Railway.';
     else msg.textContent='';
     if(backendReady&&soundWanted){audioUnavailable=false;audioAttempts=0;if(gameActive()&&audioCtx?.state==='running')openAudio(version);}
     updateSoundUI();
@@ -100,7 +100,7 @@ function display(){
   $('play').hidden=true;$('stats').textContent='Starting cloud emulator…';resetControls();applyLayout();
 }
 function play(t){
-  active(t);busy=false;inputSequence=0;pressTimes.clear();lastSentMask=0;lastSentTouch=false;pressFrameMs=coreWaitMs=serverFrameMs=decodeMs=null;pressFrameAt=0;liveBaseline=liveBehind=null;staleSince=lastVideoRepair=lastControlRepair=videoRepairs=0;desiredRate=$('videoSpeed').value==='30'?30:60;desiredQuality='high';inputBusy=false;lastInputAt=0;$('play').hidden=false;$('playInvite').hidden=role!=='host'||roomCapacity<2;if(roomCapacity===1)$('room').hidden=true;update();applyLayout();backingCtx.fillStyle='#000';backingCtx.fillRect(0,0,256,384);paintDisplay();lastFrame=0;streamFrames=0;streamSample=Date.now();openControls(t);openStream(t);void checkBackend();audioAttempts=0;audioUnavailable=false;void unlockAudio();poll(t);
+  active(t);busy=false;inputSequence=0;pressTimes.clear();lastSentMask=0;lastSentTouch=false;pressFrameMs=coreWaitMs=serverFrameMs=decodeMs=null;pressFrameAt=0;liveBaseline=liveBehind=null;staleSince=lastVideoRepair=lastControlRepair=videoRepairs=0;desiredRate=$('videoSpeed').value==='30'?30:60;desiredQuality=$('videoSpeed').value==='auto'?'balanced':'high';inputBusy=false;lastInputAt=0;$('play').hidden=false;$('playInvite').hidden=role!=='host'||roomCapacity<2;if(roomCapacity===1)$('room').hidden=true;update();applyLayout();backingCtx.fillStyle='#000';backingCtx.fillRect(0,0,256,384);paintDisplay();lastFrame=0;streamFrames=0;streamSample=Date.now();openControls(t);openStream(t);void checkBackend();audioAttempts=0;audioUnavailable=false;void unlockAudio();poll(t);
 }
 async function host(){
   if(busy||role)return;
@@ -340,7 +340,7 @@ function playAudioPacket(data){
     (compressed&&(data.byteLength!==16+2*channelBytes||view.getUint8(12)>88||view.getUint8(15)>88)))return;
   const now=audioCtx.currentTime;
   // Audio can skip after a network stall, but must never build a long delayed queue.
-  if((audioExpected!==null&&start!==audioExpected)||audioNext-now>.095)resetAudioQueue();
+  if((audioExpected!==null&&start!==audioExpected)||audioNext-now>.145)resetAudioQueue();
   audioExpected=(start+count)>>>0;
   const buffer=audioCtx.createBuffer(2,count,rate);
   const left=buffer.getChannelData(0),right=buffer.getChannelData(1);
@@ -349,7 +349,7 @@ function playAudioPacket(data){
     decodeADPCM(view,16+channelBytes,right,view.getInt16(13),view.getUint8(15));
   }else for(let i=0;i<count;i++){left[i]=view.getInt16(8+i*4,true)/32768;right[i]=view.getInt16(10+i*4,true)/32768;}
   const source=audioCtx.createBufferSource();source.buffer=buffer;source.connect(audioCtx.destination);
-  const at=audioNext>now+.008?audioNext:now+.030;audioNext=at+count/rate;
+  const at=audioNext>now+.008?audioNext:now+.045;audioNext=at+count/rate;
   audioNodes.add(source);source.onended=()=>{audioNodes.delete(source);try{source.disconnect();}catch{}};
   try{source.start(at);}catch{audioNodes.delete(source);source.disconnect();}
 }
@@ -452,13 +452,14 @@ function adaptiveRate(displayFps,emulatorFps,peerFps){
   const excess=fresh&&pressFrameMs!==null&&controlLatency!==null&&pressFrameMs-controlLatency>100;
   const queued=(serverFrameMs!==null&&serverFrameMs>48)||(decodeMs!==null&&decodeMs>45)||(liveBehind!==null&&liveBehind>75);
   const networkCongested=minimumPing!==null&&pingMs!==null&&pingMs>minimumPing+65;
-  const videoStarved=videoAverage<(streamTarget===60?34:22);
+  const videoStarved=videoAverage<(pacedStream?(streamTarget===60?45:24):(streamTarget===60?34:22));
   const congested=queued||networkCongested||excess||videoStarved;
   // A 45–50 FPS stream with a responsive core is not a reason to destroy video quality.
   // React to sustained queueing or starvation, rather than isolated missed frames.
   const bad=speed<53||congested;
   if(bad){
     slowSamples++;goodSamples=0;
+    if(pacedStream&&speed<53&&streamTarget===60&&slowSamples>=3&&Date.now()-lastRateChange>5000){targetRate(30);slowSamples=0;return;}
     if(congested&&slowSamples>=2&&qualitySupported&&desiredQuality!=='low'&&Date.now()-qualityChangedAt>2500){
       targetQuality(desiredQuality==='high'?'balanced':'low');slowSamples=0;return;
     }
@@ -468,19 +469,19 @@ function adaptiveRate(displayFps,emulatorFps,peerFps){
     }
   }else{
     slowSamples=0;
-    goodSamples=(speed>=57&&videoAverage>=(streamTarget===60?42:25)&&!excess&&(minimumPing===null||pingMs<minimumPing+40))?goodSamples+1:0;
-    if(goodSamples>=10&&Date.now()-lastRateChange>12000&&Date.now()-qualityChangedAt>12000){
+    goodSamples=(speed>=57&&videoAverage>=(pacedStream?(streamTarget===60?54:28):(streamTarget===60?42:25))&&!excess&&(minimumPing===null||pingMs<minimumPing+40))?goodSamples+1:0;
+    if(goodSamples>=(pacedStream?15:10)&&Date.now()-lastRateChange>(pacedStream?25000:12000)&&Date.now()-qualityChangedAt>(pacedStream?25000:12000)){
       if(streamTarget!==60)targetRate(60);
       else if(qualitySupported&&desiredQuality!=='high')targetQuality(desiredQuality==='low'?'balanced':'high');
       goodSamples=0;
     }
   }
 }
-$('videoSpeed').onchange=()=>{slowSamples=goodSamples=0;videoAverage=null;retried60=false;const v=$('videoSpeed').value;targetRate(v==='30'?30:60);targetQuality('high');};
+$('videoSpeed').onchange=()=>{slowSamples=goodSamples=0;videoAverage=null;retried60=false;const v=$('videoSpeed').value;targetRate(v==='30'?30:60);targetQuality(v==='auto'?'balanced':'high');};
 async function openStream(t,preferH264=true,attempt=0){
   const generation=++streamGeneration;
-  streamMode='connecting';streamReady=false;streamTarget=60;streamQuality=null;qualitySupported=false;qualityPending=null;staleSince=0;liveBaseline=liveBehind=null;pendingRate=0;streamStarted=Date.now();pingMs=null;minimumPing=null;videoAverage=null;slowSamples=goodSamples=0;retried60=false;lastRateChange=Date.now();
-  let ws,decodeBusy=false,latestJPEG=null,jpegFlow=false,timer=null,fellBack=false,config=null,codecMode='jpeg',waitingKey=true,lastTimestamp=0,firstDecoded=false,flow=false,lastWireSeq=-1,timingEnabled=0;
+  streamMode='connecting';streamReady=false;pacedStream=false;streamTarget=60;streamQuality=null;qualitySupported=false;qualityPending=null;staleSince=0;liveBaseline=liveBehind=null;pendingRate=0;streamStarted=Date.now();pingMs=null;minimumPing=null;videoAverage=null;slowSamples=goodSamples=0;retried60=false;lastRateChange=Date.now();
+  let ws,decodeBusy=false,latestJPEG=null,jpegFlow=false,timer=null,fellBack=false,config=null,codecMode='jpeg',waitingKey=true,lastTimestamp=0,firstDecoded=false,flow=false,lastWireSeq=-1,timingEnabled=0,lastPaint=-Infinity,startupCredits=0;
   const decodedMeta=new Map();
   function ack(seq){if(seq===null||seq===undefined)return;lastVideoAck=lastVideoAck===null?seq:Math.max(seq,lastVideoAck);streamControl({type:'video_ack',seq:lastVideoAck});}
   if(preferH264&&typeof VideoDecoder==='function'&&typeof EncodedVideoChunk==='function'){
@@ -506,20 +507,40 @@ async function openStream(t,preferH264=true,attempt=0){
       output:frame=>{
         if(t!==version||generation!==streamGeneration||streamSocket!==ws){frame.close();return;}
         firstDecoded=true;
-        // The compositor will present the latest canvas at the next refresh; don't wait
-        // for another requestAnimationFrame before submitting this decoded frame.
-        try{const m=decodedMeta.get(frame.timestamp);decodedMeta.delete(frame.timestamp);drawDSFrame(frame);lastFrame=Date.now();streamFrames++;if(m){observeFrame(m.timing);ack(m.seq);}}catch{jpegFallback();}finally{frame.close();}
+        const paint=(current)=>{
+          try{
+            const m=decodedMeta.get(current.timestamp);decodedMeta.delete(current.timestamp);
+            drawDSFrame(current);lastPaint=clock();lastFrame=Date.now();streamFrames++;
+            if(m){observeFrame(m.timing);ack(m.seq);}
+          }catch{jpegFallback();}finally{current.close();}
+        };
+        // Present immediately during normal play. If TCP delivered a burst, only
+        // present the newest decoded frame at the next display refresh. All
+        // reference frames are still decoded; no codec reset or extra FIFO.
+        if(pacedStream&&clock()-lastPaint<10){
+          if(pendingDisplay){decodedMeta.delete(pendingDisplay.timestamp);pendingDisplay.close();}
+          pendingDisplay=frame;
+          if(!displayRAF)displayRAF=requestAnimationFrame(()=>{
+            displayRAF=0;const current=pendingDisplay;pendingDisplay=null;
+            if(!current)return;
+            if(t!==version||generation!==streamGeneration||streamSocket!==ws){current.close();return;}
+            paint(current);
+          });
+        }else{
+          if(pendingDisplay){decodedMeta.delete(pendingDisplay.timestamp);clearDisplay();}
+          paint(frame);
+        }
       },
       error:()=>jpegFallback()
     });
-    streamDecoder=decoder;decoder.configure(config);decodedMeta.clear();waitingKey=true;firstDecoded=false;
+    streamDecoder=decoder;decoder.configure(config);decodedMeta.clear();waitingKey=true;firstDecoded=false;startupCredits=0;lastPaint=-Infinity;
     setTimeout(()=>{if(!firstDecoded&&codecMode==='h264'&&streamDecoder===decoder)jpegFallback();},5000);
   }
   try{
     const url=new URL(cloud+endpoint('/stream'));url.protocol='wss:';
     ws=new WebSocket(url);streamSocket=ws;ws.binaryType='arraybuffer';
     timer=setTimeout(fallback,5000);
-    ws.onopen=()=>{if(t===version&&streamSocket===ws)ws.send(JSON.stringify({key,codec:config?'h264':'jpeg',flow:1,fresh:1,timing:1,live:1,quality:desiredQuality}));};
+    ws.onopen=()=>{if(t===version&&streamSocket===ws)ws.send(JSON.stringify({key,codec:config?'h264':'jpeg',flow:1,fresh:1,timing:1,live:1,paced:1,quality:desiredQuality}));};
     ws.onmessage=async event=>{
       if(t!==version||streamSocket!==ws)return;
       if(typeof event.data==='string'){
@@ -531,10 +552,10 @@ async function openStream(t,preferH264=true,attempt=0){
           try{
             timingEnabled=msg.timing===2?2:msg.timing===1?1:0;
             if(msg.codec==='h264'){
-              codecMode='h264';flow=msg.flow===1;lastWireSeq=-1;startDecoder();streamMode='H.264 / WebSocket';
+              codecMode='h264';flow=msg.flow===1;pacedStream=flow&&msg.paced===1;lastWireSeq=-1;startDecoder();streamMode=pacedStream?'H.264 / paced WebSocket':'H.264 / WebSocket';
             }else{
               const old=streamDecoder;streamDecoder=null;clearDisplay();if(old){try{old.close();}catch{}}
-              codecMode='jpeg';jpegFlow=msg.jpegFlow===1;lastVideoAck=null;streamMode='JPEG / WebSocket';
+              codecMode='jpeg';pacedStream=false;jpegFlow=msg.jpegFlow===1;lastVideoAck=null;streamMode='JPEG / WebSocket';
             }
             clearTimeout(timer);streamReady=true;streamStarted=Date.now();sendInput(true);
             if(codecMode==='h264'){targetRate(desiredRate);targetQuality(desiredQuality);}
@@ -551,14 +572,14 @@ async function openStream(t,preferH264=true,attempt=0){
           let gap=false,seq=null;
           if(flow){seq=new DataView(event.data).getUint32(1);gap=lastWireSeq>=0&&seq!==lastWireSeq+1;lastWireSeq=seq;if(!timingEnabled)ack(seq);}
           const meta=timingEnabled?readFrameTiming(event.data,base,timingEnabled):null;
-          if(decoder.decodeQueueSize>=3||gap){decoder.reset();decoder.configure(config);decodedMeta.clear();firstDecoded=false;waitingKey=true;clearDisplay();if(!keyframe)askKeyframe();}
+          if(decoder.decodeQueueSize>=(pacedStream?15:3)||gap){decoder.reset();decoder.configure(config);decodedMeta.clear();firstDecoded=false;waitingKey=true;startupCredits=0;clearDisplay();if(!keyframe)askKeyframe();}
           if(waitingKey&&!keyframe){ack(seq);askKeyframe();return;}
           waitingKey=false;lastTimestamp=Math.max(lastTimestamp+1,Math.round(performance.now()*1000));
-          if(timingEnabled){decodedMeta.set(lastTimestamp,{timing:meta,seq});if(decodedMeta.size>24)decodedMeta.delete(decodedMeta.keys().next().value);}
+          if(timingEnabled){decodedMeta.set(lastTimestamp,{timing:meta,seq});if(decodedMeta.size>48)decodedMeta.delete(decodedMeta.keys().next().value);}
           decoder.decode(new EncodedVideoChunk({type:keyframe?'key':'delta',timestamp:lastTimestamp,duration:streamTarget===30?33333:16667,data:packet.subarray(header)}));
           // During decoder startup, allow the codec enough packets to produce its first frame.
           // After that, return video credit only when the canvas has received a decoded frame.
-          if(!firstDecoded)ack(seq);
+          if(!firstDecoded&&(!pacedStream||startupCredits++<3))ack(seq);
         }catch{jpegFallback();}
       }else{
         // New servers wrap JPEG frames in a sequence header for bounded in-flight video.
@@ -591,7 +612,7 @@ function watchdog(){
   }
   if(streamReady&&now-streamStarted>2200){
     if(now-Math.max(lastFrame,streamStarted)>1800)repairVideo('stall');
-    else if(staleSince&&clock()-staleSince>650)repairVideo('stale');
+    else if(staleSince&&clock()-staleSince>(pacedStream?2000:650))repairVideo('stale');
   }
 }
 setInterval(watchdog,250);
@@ -616,7 +637,7 @@ async function poll(t){
     if(streamReady){streamControl({type:'ping',id:Math.round(performance.now())});if(lastVideoAck!==null)streamControl({type:'video_ack',seq:lastVideoAck});}
     const emulatorRates=players.map(p=>Number(p.stats?.fps)).filter(Number.isFinite);
     if(s.event==='stats'&&emulatorRates.length)adaptiveRate(displayFps,s.fps,Math.min(...emulatorRates));
-    $('stats').textContent='Your console: '+(s.fps??'—')+' FPS · Room slowest: '+(emulatorRates.length?Math.min(...emulatorRates):'—')+' FPS · Video: '+displayFps+' FPS ('+streamMode+(streamMode.startsWith('H.264')?', target '+streamTarget:'')+')'+(pingMs!==null?' · Ping: '+pingMs+' ms':'')+' · '+(controlReady?(controlLatency===null?'Controls connected':'Control RTT: '+controlLatency+' ms'):(streamReady?'Controls: video socket':'Controls: HTTP fallback'))+'\n'+players.map(p=>'P'+p.player+': '+(p.stats?.fps??'—')+' FPS').join(' · ')+ (roomMode==='wfc'?' · WFC connection status is shown in game.':' · DS packets sent / received: '+(s.sent??0)+' / '+(s.received??0))+(pressFrameMs!==null?'\nPress → frame: '+pressFrameMs+' ms · Core wait: '+coreWaitMs+' ms':'\nPress → frame: '+(['latency-v4','stable-v5','sharp-v7'].includes(backendBuild)?'press a game button to measure':'waiting for latency update'))+(serverFrameMs!==null?' · Server video: '+serverFrameMs+' ms · Decode: '+decodeMs+' ms':'')+(liveBehind!==null?' · Extra video delay: '+liveBehind+' ms':'')+(streamQuality?' · Quality: '+streamQuality:'')+(videoRepairs?' · Video refreshed: '+videoRepairs:'')+(lastFrame&&Date.now()-lastFrame>1500?'\nVideo delayed — reconnecting automatically.':'');
+    $('stats').textContent='Your console: '+(s.fps??'—')+' FPS · Room slowest: '+(emulatorRates.length?Math.min(...emulatorRates):'—')+' FPS · Video: '+displayFps+' FPS ('+streamMode+(streamMode.startsWith('H.264')?', target '+streamTarget:'')+')'+(pingMs!==null?' · Ping: '+pingMs+' ms':'')+' · '+(controlReady?(controlLatency===null?'Controls connected':'Control RTT: '+controlLatency+' ms'):(streamReady?'Controls: video socket':'Controls: HTTP fallback'))+'\n'+players.map(p=>'P'+p.player+': '+(p.stats?.fps??'—')+' FPS').join(' · ')+ (roomMode==='wfc'?' · WFC connection status is shown in game.':' · DS packets sent / received: '+(s.sent??0)+' / '+(s.received??0))+(pressFrameMs!==null?'\nPress → frame: '+pressFrameMs+' ms · Core wait: '+coreWaitMs+' ms':'\nPress → frame: '+(['latency-v4','stable-v5','sharp-v7','paced-v10'].includes(backendBuild)?'press a game button to measure':'waiting for latency update'))+(serverFrameMs!==null?' · Server video: '+serverFrameMs+' ms · Decode: '+decodeMs+' ms':'')+(liveBehind!==null?' · Extra video delay: '+liveBehind+' ms':'')+(streamQuality?' · Quality: '+streamQuality:'')+(Number.isFinite(s.coreP95)?' · Core work p95: '+s.coreP95+' ms':'')+(emulatorRates.length&&Math.min(...emulatorRates)<50?' · Server emulation is slow: try fewer consoles.':'')+(videoRepairs?' · Video refreshed: '+videoRepairs:'')+(lastFrame&&Date.now()-lastFrame>1500?'\nVideo delayed — reconnecting automatically.':'');
   }catch(e){if(t!==version)return;if(e.status===404||e.status===403){end('Room expired or cloud restarted.');return;}status('Cloud connection interrupted. Retrying…');}
   if(t===version)setTimeout(()=>poll(t),1000);
 }

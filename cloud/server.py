@@ -196,7 +196,7 @@ async def privacy(req,call_next):
 
 @app.get("/")
 def health():
-    return {"service":"DS Library cloud multiplayer","coreReady":CORE.is_file(),"maxPlayers":min(4,MAX_CONSOLES),"wfcReady":wfc_ready(),"wfcProvider":"Kaeru WFC","build":"sharp-v7","videoQualityVersion":2,"audio":True,"inputProtocol":4,"frameTiming":2}
+    return {"service":"DS Library cloud multiplayer","coreReady":CORE.is_file(),"maxPlayers":min(4,MAX_CONSOLES),"wfcReady":wfc_ready(),"wfcProvider":"Kaeru WFC","build":"paced-v10","videoQualityVersion":3,"pacedVideo":1,"audio":True,"inputProtocol":4,"frameTiming":2}
 
 async def bounded_body(req,limit):
     raw=bytearray()
@@ -413,13 +413,14 @@ async def stream(ws:WebSocket,code:str):
         want_h264=requested=="h264" and stream_room.video_modes is not None
         profile=data.get("quality")
         if profile not in ("high","balanced","low"):profile="high"
-        epoch=stream_room.select_stream(i,int(want_h264),profile=profile)
         flow=want_h264 and data.get("flow")==1
+        paced=bool(flow and data.get("paced")==1)
+        epoch=stream_room.select_stream(i,int(want_h264),profile=profile,paced=paced)
         jpeg_flow=data.get("fresh")==1
         timing_enabled=(2 if data.get("live")==1 else 1) if data.get("timing")==1 else 0
         in_flight=deque();credit=4;rtt_samples=deque(maxlen=120)
         if requested is None:await ws.send_json({"ready":True})
-        else:await ws.send_json({"ready":True,"codec":"h264" if want_h264 else "jpeg",**({"flow":1} if flow else {}),**({"jpegFlow":1} if not want_h264 and jpeg_flow else {}),**({"timing":timing_enabled} if timing_enabled else {}),**({"quality":profile} if want_h264 and data.get("live")==1 else {})})
+        else:await ws.send_json({"ready":True,"codec":"h264" if want_h264 else "jpeg",**({"flow":1} if flow else {}),**({"paced":1} if paced else {}),**({"jpegFlow":1} if not want_h264 and jpeg_flow else {}),**({"timing":timing_enabled} if timing_enabled else {}),**({"quality":profile} if want_h264 and data.get("live")==1 else {})})
         send_lock=asyncio.Lock()
         async def send_json_safe(msg):
             async with send_lock:await asyncio.wait_for(ws.send_json(msg),timeout=2)
@@ -443,20 +444,25 @@ async def stream(ws:WebSocket,code:str):
                     # TCP cannot withdraw data already queued. End only this video socket so a new one starts live.
                     return
                 if mode==1:
-                    if flow and (len(in_flight)>=credit or (in_flight and rtt_samples and time.monotonic()-in_flight[0][1]>min(rtt_samples)+.065)):
+                    if flow and (len(in_flight)>=credit or (not paced and in_flight and rtt_samples and time.monotonic()-in_flight[0][1]>min(rtt_samples)+.065)):
                         await asyncio.sleep(.003);continue
                     if packets:
                         if last_seq>=0 and packets[0][0]!=last_seq+1:waiting=True
-                        if len(packets)>(3 if flow else 5) or (flow and len(packets)>1 and time.monotonic()-packets[0][3]>.075):waiting=True
+                        if not paced and (len(packets)>(3 if flow else 5) or (flow and len(packets)>1 and time.monotonic()-packets[0][3]>.075)):waiting=True
                         if waiting:
                             keys=[k for k,p in enumerate(packets) if p[1]]
-                            if keys and (not flow or len(packets)-keys[-1]<=3):packets=packets[keys[-1]:];waiting=False
+                            if keys and (paced or not flow or len(packets)-keys[-1]<=3):
+                                # Starting a freshly negotiated paced stream, keep
+                                # every reference after the FIRST keyframe.
+                                packets=packets[keys[0] if paced else keys[-1]:];waiting=False
                             else:
                                 if time.monotonic()-last_key_request>.2:stream_room.request_keyframe(i,epoch);last_key_request=time.monotonic()
-                                last_seq=packets[-1][0];packets=[]
+                                last_seq=packets[-1][0]
+                                if paced:stream_room.acknowledge_video(i,last_seq,epoch,credit)
+                                packets=[]
                         for seq,key,packet,captured_at,timing in packets:
                             if flow and len(in_flight)>=credit:break
-                            if flow and time.monotonic()-captured_at>.12 and len(packets)>1:
+                            if flow and not paced and time.monotonic()-captured_at>.12 and len(packets)>1:
                                 waiting=True;last_seq=seq;break
                             if flow:in_flight.append((seq,time.monotonic()))
                             payload=bytes([int(key)])+(seq.to_bytes(4,"big") if flow else b"")+(video_timing_header(timing,timing_enabled) if timing_enabled else b"")+packet
@@ -494,9 +500,16 @@ async def stream(ws:WebSocket,code:str):
                             # Don't enlarge the window because of congestion-induced latency.
                             rate=60 if stream_room.modes[i]==1 and stream_room.video_modes[i].value==1 else 30
                             base=min(rtt_samples)
-                            target=max(3,min(10 if rate==60 else 6,math.ceil(base*rate)+1))
-                            # If display acknowledgments slow, shrink the pipeline instead of buffering old video.
-                            credit=max(2,min(target,credit-1)) if sample>base+.065 else target
+                            if paced and stream_room.modes[i]==1:
+                                # Fill the actual network RTT plus only two frames.
+                                # Bounded credit controls encoding; jitter never destroys
+                                # the H.264 prediction chain or fills an unbounded queue.
+                                target=max(4,min(12 if rate==60 else 8,math.ceil(base*rate)+2))
+                                credit=target if sample<=base+.080 else max(3,min(target,credit-1))
+                                stream_room.acknowledge_video(i,ack,epoch,credit)
+                            else:
+                                target=max(3,min(10 if rate==60 else 6,math.ceil(base*rate)+1))
+                                credit=max(2,min(target,credit-1)) if sample>base+.065 else target
                 elif kind=='ping':
                     ident=data.get('id')
                     if type(ident) is int and 0<=ident<=2**53 and now-last_ping>=.2:

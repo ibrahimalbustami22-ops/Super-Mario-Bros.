@@ -199,7 +199,7 @@ class Core:
         av=AV();self.lib.retro_get_system_av_info(C.byref(av));self.fps=av.timing.fps if 20<=av.timing.fps<=120 else 59.8261
         self.audio_rate=round(av.timing.sample_rate) if 8000<=av.timing.sample_rate<=96000 else 32768
         self.savefile=self.dir/'battery.srm';self.load_battery()
-        self.report('ready',core=(sysinfo.library_name or b'').decode(errors='replace'),version=(sysinfo.library_version or b'').decode(errors='replace'),fps=self.fps)
+        self.report('ready',core=(sysinfo.library_name or b'').decode(errors='replace'),version=(sysinfo.library_version or b'').decode(errors='replace'),fps=self.fps,jit=self.options.get(b'melonds_jit_enable')==b'enabled')
     def configure_abi(self):
         l=self.lib
         signatures={'retro_set_environment':(None,[ENV]),'retro_set_video_refresh':(None,[VIDEO]),'retro_set_audio_sample':(None,[AUDIO]),'retro_set_audio_sample_batch':(None,[BATCH]),'retro_set_input_poll':(None,[POLL]),'retro_set_input_state':(None,[INPUT]),'retro_init':(None,[]),'retro_deinit':(None,[]),'retro_run':(None,[]),'retro_load_game':(C.c_bool,[C.POINTER(Game)]),'retro_unload_game':(None,[]),'retro_get_system_info':(None,[C.POINTER(System)]),'retro_get_system_av_info':(None,[C.POINTER(AV)]),'retro_set_controller_port_device':(None,[C.c_uint,C.c_uint]),'retro_get_memory_data':(C.c_void_p,[C.c_uint]),'retro_get_memory_size':(C.c_size_t,[C.c_uint])}
@@ -298,8 +298,13 @@ class Core:
         # H.264 mode captures every DS frame (up to ~60 FPS); legacy JPEG remains ~30 FPS.
         mode=self.video_mode.value if self.video_mode is not None else 0
         if mode<0:return # No viewer: skip raw frame copy and encoding.
-        fast=mode==1
-        if now-self.last_frame<(1/120 if fast else 1/32):return
+        # Each retro_run supplies one frame. At 30 FPS use every second
+        # frame, avoiding uneven 2/3-frame gaps caused by a wall-clock cutoff.
+        if getattr(self,'capture_mode',None)!=mode or not self.last_frame:
+            self.capture_mode=mode;self.capture_phase=0
+        if mode!=1:
+            self.capture_phase=getattr(self,'capture_phase',0)^1
+            if self.capture_phase==0:return
         self.last_frame=now
         try:
             n=pitch*h
@@ -345,27 +350,31 @@ class Core:
         try:
             p=self.lib.retro_get_memory_data(0);n=self.lib.retro_get_memory_size(0)
             if p and 0<n<=32*1024*1024:
-                raw=C.string_at(p,n);tmp=self.savefile.with_suffix('.tmp');tmp.write_bytes(raw);tmp.replace(self.savefile)
+                raw=C.string_at(p,n)
+                if raw==getattr(self,'last_battery',None):return
+                tmp=self.savefile.with_suffix('.tmp');tmp.write_bytes(raw);tmp.replace(self.savefile);self.last_battery=raw
         except Exception:pass
     def run(self,barrier,stop):
         barrier.wait(timeout=60)
         if not self.wfc:self.start_network()
         barrier.wait(timeout=20)
-        self.report('linked');deadline=time.perf_counter();start=deadline;last_save=start;last_report=start;frames=0
+        self.report('linked');deadline=time.perf_counter();start=deadline;last_save=start;last_report=start;frames=0;work=[]
         while not stop.is_set() and self.running:
+            work_start=time.perf_counter()
             if not self.wfc:
                 self.receive()
                 if self.net.poll:self.net.poll()
             if self.frame_time and self.frame_time.callback:self.frame_time.callback(round(1_000_000/self.fps))
             self.refresh_input();self.lib.retro_run();self.flush_audio();frames+=1
             if self.fatal:raise RuntimeError(self.fatal)
-            now=time.perf_counter()
+            now=time.perf_counter();work.append((now-work_start)*1000)
             if now-last_report>=1.0:
-                self.report('stats',fps=round(frames/(now-last_report),1),sent=self.tx,received=self.rx,dropped=self.drop);frames=0;last_report=now
+                durations=sorted(work);p95=durations[int((len(durations)-1)*.95)]
+                self.report('stats',fps=round(frames/(now-last_report),1),sent=self.tx,received=self.rx,dropped=self.drop,coreP95=round(p95,1),coreAvg=round(sum(work)/len(work),1));frames=0;work.clear();last_report=now
             if now-last_save>=5:self.save_battery();last_save=now
             deadline+=1/self.fps
             if deadline>now:time.sleep(deadline-now)
-            elif now-deadline>.1:deadline=now
+            elif now-deadline>1/self.fps:deadline=now
     def close(self):
         if self.active:
             try:
@@ -456,15 +465,19 @@ class Room:
         self.video_modes=video_modes;self.idle_video=idle_video;self.modes=[-1 if idle_video else 0]*self.count;self.stream_epoch=[0]*self.count
         if self.video_modes is not None:
             for value,mode in zip(self.video_modes,self.modes):value.value=mode
-        self.profiles=['high']*self.count;self.jpeg_timing=[(0,0,0) for _ in states];self.h264_packets=[deque(maxlen=8) for _ in states];self.h264_seq=[0]*self.count;self.force_key=[False]*self.count
+        self.profiles=['high']*self.count;self.jpeg_timing=[(0,0,0) for _ in states];self.h264_packets=[deque(maxlen=16) for _ in states];self.h264_seq=[0]*self.count;self.force_key=[False]*self.count
+        # For negotiated paced streams the encoder consumes credit, not the network.
+        # Raw frames are overwritten in the mailbox while all encoded references are retained.
+        self.paced=[False]*self.count;self.video_acked=[0]*self.count;self.video_credit=[4]*self.count
         for i in range(self.count):threading.Thread(target=self.encode_loop,args=(i,),daemon=True).start()
         threading.Thread(target=self.report_loop,daemon=True).start()
-    def select_stream(self,i,mode,expected=None,profile='high'):
+    def select_stream(self,i,mode,expected=None,profile='high',paced=False):
         # The epoch ensures an older socket cannot reset a newer connection.
         with self.cv:
             if expected is not None and self.stream_epoch[i]!=expected:return None
             self.stream_epoch[i]+=1;mode=-1 if mode<0 and self.idle_video else int(bool(mode>0 and self.video_modes is not None));self.modes[i]=mode
             if self.video_modes is not None:self.video_modes[i].value=mode
+            self.paced[i]=bool(paced and mode==1);self.video_acked[i]=self.h264_seq[i];self.video_credit[i]=4
             self.profiles[i]=profile if profile in ('high','balanced','low') else 'high';self.h264_packets[i].clear();self.force_key[i]=mode==1;self.images[i]=None;self.jpeg_timing[i]=(0,0,0);self.cv.notify_all()
             return self.stream_epoch[i]
     def ensure_jpeg(self,i):
@@ -479,14 +492,30 @@ class Room:
         with self.cv:
             if self.stream_epoch[i]!=epoch or self.modes[i]!=1 or profile not in ('high','balanced','low'):return None
             if self.profiles[i]!=profile:
-                self.profiles[i]=profile;self.h264_packets[i].clear();self.force_key[i]=True;self.cv.notify_all()
+                self.profiles[i]=profile
+                # Keep previously encoded references for paced clients. The new
+                # encoder begins with an IDR, but sequence IDs stay contiguous.
+                if not self.paced[i]:self.h264_packets[i].clear()
+                self.force_key[i]=True;self.cv.notify_all()
             return profile
+    def acknowledge_video(self,i,seq,epoch,credit):
+        with self.cv:
+            if self.stream_epoch[i]!=epoch or not self.paced[i]:return
+            self.video_acked[i]=max(self.video_acked[i],min(seq,self.h264_seq[i]))
+            self.video_credit[i]=max(2,min(12,credit))
+            while self.h264_packets[i] and self.h264_packets[i][0][0]<=self.video_acked[i]:self.h264_packets[i].popleft()
+            self.cv.notify_all()
+    def encoding_blocked(self,i):
+        return self.modes[i]==1 and self.paced[i] and self.h264_seq[i]-self.video_acked[i]>=self.video_credit[i]
     def request_keyframe(self,i,epoch):
         with self.cv:
             if self.stream_epoch[i]==epoch and self.modes[i]==1:self.force_key[i]=True
     def encode_loop(self,i):
         encoder=None;encoder_epoch=-1;encoder_profile=None
         while not self.stop.is_set():
+            with self.cv:
+                if self.encoding_blocked(i):
+                    self.cv.wait(timeout=.1);continue
             try:
                 mailbox=self.frames[i]
                 if hasattr(mailbox,'get_timed'):frame,timing=mailbox.get_timed(timeout=.25)
@@ -494,6 +523,7 @@ class Room:
             except queue.Empty:continue
             except (ValueError,OSError,EOFError):return
             with self.cv:
+                if self.encoding_blocked(i):continue
                 mode,epoch=self.modes[i],self.stream_epoch[i];profile=self.profiles[i];force=self.force_key[i];self.force_key[i]=False
             if mode<0:
                 encoder=None;continue
